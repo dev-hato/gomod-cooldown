@@ -2,7 +2,7 @@ module github.com/dev-hato/gomod-cooldown
 
 go 1.27.5
 
-require golang.org/x/mod v0.43.0
+require golang.org/x/mod v0.44.0
 
 require (
 	github.com/adrg/xdg v0.5.3 // indirect

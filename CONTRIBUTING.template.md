@@ -54,10 +54,11 @@ use the Node.js version in [package.json](package.json) and install GNU
 `envsubst`. Run from the repository root:
 
 ```sh
+# Construct the placeholder at runtime so this guide can render itself.
 export GO_VERSION="$(awk '/^go / {print $2; exit}' go.mod)"
 for name in README README.ja CONTRIBUTING
 do
-  envsubst '$GO_VERSION' < "$name.template.md" > "$name.md"
+  envsubst "$(printf '$%s' GO_VERSION)" < "$name.template.md" > "$name.md"
 done
 npm ci --ignore-scripts
 npx --no-install rulesync generate

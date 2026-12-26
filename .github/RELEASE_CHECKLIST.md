@@ -17,9 +17,8 @@ provide the mutation protection without storing a signing key in Actions.
     --input .github/environments/release.json
   ```
 
-  The checked-in settings let the initiator approve their own deployment.
-  Keep `prevent_self_review` disabled while there is only one reviewer.
-  Otherwise that reviewer could never approve a release they started.
+  Keep `prevent_self_review` disabled so the sole reviewer can approve
+  a release they started.
   For the same reason, do not add a `CODEOWNERS` file that names only the pull
   request author while code-owner review is required on `main`.
 
@@ -47,12 +46,7 @@ provide the mutation protection without storing a signing key in Actions.
   empty `[Unreleased]` section, and update the comparison links at the bottom.
   Omit the leading `v` from the section and link labels, but use the exact
   requested `v` tag in the comparison URL.
-- For the first release under the new module path, check that `go list -m`
-  prints `github.com/dev-hato/gomod-cooldown`. The old v0.7.0 tag still
-  declares the previous path. After publishing and verifying a tag, update
-  [both README templates](../CONTRIBUTING.md#regenerate-documentation) with
-  the exact install command. Use `@latest` only after verifying that it selects
-  a stable release under the new path.
+- Check that `go list -m` prints `github.com/dev-hato/gomod-cooldown`.
 - Copy the full 40-character SHA shown for the successful `main` CI run.
 - Confirm `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
   `LICENSES/Apache-2.0.txt` are tracked and correct.
@@ -78,6 +72,11 @@ closed.
 Never move or delete a release tag. If a repeatable validation failure requires
 a code change, fix it on `main` and use the next release candidate or patch
 version instead of resuming the old tag.
+
+After verifying a published tag, update
+[both README templates](../CONTRIBUTING.md#regenerate-documentation) with
+the exact install command. Use `@latest` only after verifying that it selects
+a stable release under the new module path.
 
 ## Release-candidate verification
 

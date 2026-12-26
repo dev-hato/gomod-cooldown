@@ -13,16 +13,16 @@ your command runs and shuts down when the command exits.
 
 ## Installation
 
-Use Go 1.27.5 or later. From a checkout of this repository, run:
+Use Go 1.27.5 or later. Add the directory shown by `go env GOBIN` to
+`PATH`. If it is empty, use `bin` under the first GOPATH entry.
+Run these commands from the repository root.
 
 ```sh
 go install ./cmd/gomod-cooldown
 gomod-cooldown --help
 ```
 
-Ensure the Go installation directory (`go env GOBIN`, or the `bin` directory
-under your first GOPATH entry) is on your `PATH`. To build a local binary
-without installing it, run `go build ./cmd/gomod-cooldown`.
+To build without installing, run `go build ./cmd/gomod-cooldown`.
 
 The [v0.7.0 tag](https://github.com/dev-hato/gomod-cooldown/blob/v0.7.0/go.mod)
 declares the previous module path. Until a stable tag declares the
@@ -37,24 +37,19 @@ gomod-cooldown --cooldown=14d -- go get -u -t ./...
 go mod tidy
 ```
 
-Run it from the root of the module to update. `-t` includes dependencies of
-tests. Omit it and use `go get -u ./...` if test dependencies should not be
-updated. Review the `go.mod` and `go.sum` diff and run the module's tests after
-the update. The separate `go mod tidy` runs outside the temporary proxy.
+Run the update from the module root. Omit `-t` to skip test dependencies.
+The separate `go mod tidy` runs outside the temporary proxy. Review the
+`go.mod` and `go.sum` changes and run the module's tests.
 
-Avoid `go get -u all` for this workflow. `all` can retain dependency-internal
-packages from the existing package graph while their providing modules are
-being upgraded. A newer module may have removed one of those internal
-packages. If so, the upgrade can fail with "does not contain package" even
-though the main module does not import that package directly. Scoping the
-update to `./...` starts from packages in the main module instead.
+Use `./...` to start from packages in your module. With `go get -u all`,
+Go may also try to update internal packages that a dependency has since
+removed, causing a "does not contain package" error.
 
 ## Command reference
 
-The syntax is `gomod-cooldown [flags] -- command [args...]`. The command is
-started directly with its original argv, never through a shell. The child gets
-only the temporary local URL as `GOPROXY`; the caller's environment and `go env`
-configuration are unchanged.
+`gomod-cooldown [flags] -- command [args...]` starts the command with the
+original arguments and no shell. It sets only the child's `GOPROXY` to the
+temporary local URL, leaving the caller's environment and `go env` unchanged.
 
 ### Options and defaults
 
@@ -62,15 +57,15 @@ configuration are unchanged.
   example: `168h`, `1.5d`, `7d`, or `14d12h`. `1.5d` is 36 hours. It must be
   positive.
 - `--upstream=https://proxy.golang.org` selects the single fixed upstream.
-- `--time-source=commit` is the default. It uses only `.info.Time` and has the
-  same per-module discovery shape as normal Go commands. `combined` is an
-  explicit, high-cost mode that also uses index timestamps.
+- `--time-source=commit` uses commit times. The slower `combined` mode also
+  reads [index timestamps](#availability-time).
 - `--upstream-timeout=30s` bounds upstream HTTP requests.
 - `--verbose` emits upstream-request and decision diagnostics.
 
-`--help` and `-h` print command help to stdout and exit successfully without
-requiring `--`. `--version` prints `gomod-cooldown <version>` to stdout. A
-build without embedded module-version metadata reports `devel`.
+`--help` and `-h` print help. `--version` prints `gomod-cooldown <version>`,
+using `devel` if the build lacks module-version metadata. These options
+write to stdout and need no `--`. Diagnostics go to stderr. The child
+inherits the caller's stdin, stdout and stderr.
 
 ### Exit codes and signals
 
@@ -79,17 +74,12 @@ build without embedded module-version metadata reports `devel`.
 - `2`: CLI usage was invalid.
 - `126`: the child command was found but could not be started.
 - `127`: the child command was not found.
-- Otherwise, a normally exiting child's status is returned unchanged. On
-  Linux and macOS, the child and its descendants run in a dedicated process
-  group. SIGINT and SIGTERM delivered to the wrapper are forwarded once to
-  that group. With an interactive controlling terminal, the child group
-  temporarily owns the foreground while it runs. As a result, terminal input
-  and terminal-generated SIGINT and SIGTERM retain their normal behavior.
-  Signal termination is reported as `128 + signal` (`130` for SIGINT and `143`
-  for SIGTERM).
+- A normally exiting child's status is returned unchanged.
 
-Help and version output use stdout. Wrapper diagnostics use stderr, and the
-child process inherits the caller's stdin, stdout, and stderr.
+On Linux and macOS, the wrapper forwards SIGINT and SIGTERM once to the
+child's dedicated process group. On an interactive terminal the group runs
+in the foreground, so input and terminal signals work as usual. Signal
+termination returns `128 + signal` (`130` for SIGINT and `143` for SIGTERM).
 
 ## What is filtered
 
@@ -98,33 +88,29 @@ endpoints, including version-specific `.info`, `.mod` and `.zip`, pass through
 to the configured upstream. For example, `go get example.com/mod@v1.2.3`
 can download that exact version during its cooldown.
 
-If `@latest` is too recent, the proxy filters `@v/list` and returns the
+If the upstream `@latest` is too recent or its tagged `.info` is unavailable
+(404 or 410), the proxy filters `@v/list` and returns the
 highest eligible tagged release, or the highest tagged prerelease if no
 release remains. It never invents pseudo-versions. If only older
 pseudo-versions remain, `@latest` can return 404.
 
 ### Unavailable versions and caching
 
-An upstream `@v/list` may name a version whose `.info` endpoint returns 404 or 410. When that happens, the wrapper treats only that unavailable version as
-unusable and omits it from discovery. That negative result is cached for the
-rest of the CLI invocation. Other `.info` failures, including 403, 429, 5xx,
-transport errors, and malformed or inconsistent metadata, continue to fail
-discovery with 502.
+If `.info` returns 404 or 410 for a listed version, the proxy skips only
+that version. Other failures, including 403, 429, 5xx, transport errors and
+malformed or inconsistent metadata, fail discovery with 502.
 
-The wrapper caches validated `.info` data for one invocation. It fetches
-`@v/list` and `@latest` anew for each request. It never appends another proxy
-or `,direct` to the child's `GOPROXY`, as that could bypass a discovery 404.
+For one run, the proxy caches validated `.info` data and `.info` responses
+of 404 or 410. It fetches `@v/list` and `@latest` anew for each request.
+It never appends another proxy or `,direct` to the child's `GOPROXY`,
+as that could bypass a discovery 404.
 
 ### Compatibility across major versions
 
-Removing the highest usable compatible version must not silently promote
-a higher `+incompatible` tag.
-If the removed compatible
-version has a real, module-aware `.mod` file, higher `+incompatible`
-candidates are omitted too. A synthetic legacy `.mod` containing only
-`module <path>` is not treated as evidence of module awareness, so those
-candidates remain visible. An exact or already-pinned `+incompatible` version
-remains downloadable through the version-specific pass-through endpoints.
+If the highest usable compatible version is in cooldown and higher
+`+incompatible` tags remain, the proxy checks the compatible version's `.mod`.
+It hides those tags for a module-aware file and keeps them for a synthetic
+legacy file containing only `module <path>`.
 
 GOPROXY discovery requests do not tell the proxy the original version query or
 the currently selected version. Consequently, this safeguard can also make a
@@ -133,23 +119,12 @@ exact version when that distinction matters.
 
 ## Availability time
 
-`.info.Time` is a commit time, not a publish time. A new tag can point at an
-old commit. This is the default availability source because it only requires
-per-module proxy requests and remains practical for interactive use.
+The default `commit` mode uses `.info.Time` and needs only per-module proxy
+requests. A new tag on an old commit can be eligible immediately.
 
-The official `index.golang.org` feed supplies the time a module version was
-first cached by `proxy.golang.org`. That first-cached time is an availability
-time, not an exact tag publish time.
-
-`--time-source=combined` is deliberately opt-in. The index has no per-module
-lookup API. So startup reads the complete chronological global feed from the
-cutoff through the present using `since` and `limit=2000`, paging until the
-final short page. It can take a long time for a large cooldown window. A
-malformed record, HTTP failure, timeout, or cursor that does not advance fails
-setup before the child starts. The proxy never falls back to commit time. This mode requires
-the exact official `https://proxy.golang.org` upstream.
-
-For each discovery candidate:
+`--time-source=combined` also considers when `proxy.golang.org` first cached
+the version. This timestamp can differ from the tag's publication time.
+This mode requires `https://proxy.golang.org` as the upstream.
 
 ```text
 availableAt = max(commitTime, firstCachedTime)
@@ -157,9 +132,14 @@ cutoff = now - cooldown
 allow when availableAt <= cutoff
 ```
 
-Versions absent from the fully read recent snapshot are treated as first-cached
-before the cutoff. The index/proxy relationship can race, so this is not a
-strict security boundary.
+`index.golang.org` has no per-module lookup. At startup the wrapper reads
+the global feed from just before the cutoff through the present using `since`
+and `limit=2000` until it reaches a short page. Longer windows take more
+time. A malformed record, HTTP error, timeout or stalled cursor stops setup
+before the child starts.
+
+The wrapper treats versions absent from this snapshot as cached by the cutoff.
+Delays between the index and proxy can let recent versions through.
 
 ## Troubleshooting
 
@@ -190,13 +170,10 @@ strict security boundary.
 
 ## Compatibility
 
-The v1 compatibility contract covers flag names and meanings, defaults, and
-stdout/stderr behavior. It also covers the documented exit codes and the
-platform-specific signal behavior documented above. The contract includes the
-`github.com/dev-hato/gomod-cooldown` install/module path. A corrective patch
-that brings filtering behavior back into line with the documented policy may
-change an individual version decision. Such changes are documented in
-[CHANGELOG.md](CHANGELOG.md).
+The v1 contract covers flag names, meanings and defaults, stdout and stderr,
+exit codes, platform-specific signal handling and the module path
+`github.com/dev-hato/gomod-cooldown`. Fixes that restore documented filtering
+can change individual version decisions. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Project information
 

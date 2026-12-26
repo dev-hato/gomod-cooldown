@@ -15,7 +15,8 @@
 - In `internal/cli`, preserve argv and the child's environment except for
   `GOPROXY`. Start the child without a shell. The local URL must stand alone.
   Adding another proxy or `,direct` would let discovery bypass a 404.
-- In `internal/proxy`, bind to loopback and validate the host and path.
+- Bind to loopback and validate the Host header in `internal/cli`.
+  Validate request paths in `internal/proxy`.
   A child request must never escape the configured upstream origin or path.
   Treat all proxy and index data as untrusted. Reject inconsistent metadata
   with 502 and abort combined-mode setup on an incomplete index snapshot.

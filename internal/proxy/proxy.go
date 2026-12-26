@@ -100,8 +100,6 @@ type keptVersions struct {
 	compatible compatibleVersion
 }
 
-// metadataCache shares each in-flight .info or .mod request among callers.
-// The two endpoints have different negative caching policies.
 type metadataCache[T any] struct {
 	mu      sync.Mutex
 	entries map[string]*metadataCall[T]
@@ -331,7 +329,7 @@ func (s *Server) resolveLatestTag(ctx context.Context, latest moduleInfo) (Versi
 		return latest.info(), nil
 	}
 
-	tagInfo, err := s.info(ctx, latest.module)
+	tagInfo, err := s.infos.get(ctx, latest.module)
 	if err != nil {
 		if unavailableInfo(err) {
 			return VersionInfo{}, errFallbackToList
@@ -376,7 +374,7 @@ func (ex exchange) handleLatestFallback(ctx context.Context, path string) {
 		http.NotFound(ex.w, ex.r)
 		return
 	}
-	info, err := ex.server.info(ctx, module.Version{Path: path, Version: chosen})
+	info, err := ex.server.infos.get(ctx, module.Version{Path: path, Version: chosen})
 	if err != nil {
 		ex.badGateway(err)
 		return
@@ -406,7 +404,7 @@ func (s *Server) filter(ctx context.Context, list moduleVersions) ([]string, err
 	kept := keptVersions{path: list.path, versions: make([]string, 0, len(candidates))}
 	latestCompatibleInCooldown := false
 	for _, version := range candidates {
-		info, err := s.info(ctx, module.Version{Path: list.path, Version: version})
+		info, err := s.infos.get(ctx, module.Version{Path: list.path, Version: version})
 		if err != nil {
 			if unavailableInfo(err) {
 				continue
@@ -485,29 +483,24 @@ func (s *Server) allowed(m moduleInfo) (bool, error) {
 	return ok, nil
 }
 
-func (s *Server) info(ctx context.Context, mod module.Version) (VersionInfo, error) {
-	return s.infos.get(ctx, mod)
-}
-
 // Closing done publishes the result to waiters. A nil done marks a cache hit.
-// Drop failed calls so later lookups can retry, except for a missing
-// .info file, which marks the version unavailable for this run.
 func (c *metadataCache[T]) get(ctx context.Context, mod module.Version) (T, error) {
 	key := availability.Key(mod)
 	for {
 		c.mu.Lock()
-		call, exists := c.entries[key]
-		if !exists {
+		call := c.entries[key]
+		if call == nil {
 			call = &metadataCall[T]{done: make(chan struct{})}
 			c.entries[key] = call
 			c.mu.Unlock()
 
 			call.value, call.err = c.fetch(ctx, mod)
 			c.mu.Lock()
+			// Only missing .info responses stay cached after a failure.
 			if call.err != nil && !unavailableInfo(call.err) {
 				delete(c.entries, key)
+				call.retryWaiters = errors.Is(call.err, ctx.Err())
 			}
-			call.retryWaiters = ctx.Err() != nil && errors.Is(call.err, ctx.Err())
 			close(call.done)
 			call.done = nil
 			c.mu.Unlock()
@@ -521,7 +514,6 @@ func (c *metadataCache[T]) get(ctx context.Context, mod module.Version) (T, erro
 
 		select {
 		case <-done:
-			// A canceled leader must not cancel another caller's live request.
 			if call.retryWaiters && ctx.Err() == nil {
 				continue
 			}

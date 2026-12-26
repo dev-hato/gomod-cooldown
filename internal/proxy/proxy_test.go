@@ -372,19 +372,15 @@ func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 			defer up.Close()
 			s := newTestServer(t, up.URL, availability.CommitTimeSource{})
 
-			r := httptest.NewRecorder()
-			s.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
-			if r.Code != http.StatusBadGateway {
-				t.Fatalf("status=%d body=%q", r.Code, r.Body.String())
-			}
-			// Unlike an unavailable .info, a missing .mod must be retried.
-			// Once it succeeds, only that successful result should be cached.
-			for range 2 {
-				retry := httptest.NewRecorder()
-				s.ServeHTTP(retry, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
-				if retry.Code != http.StatusOK || retry.Body.Len() != 0 || modCalls.Load() != 2 {
-					t.Fatalf("status=%d body=%q .mod calls=%d", retry.Code, retry.Body.String(), modCalls.Load())
+			for i, want := range []int{http.StatusBadGateway, http.StatusOK, http.StatusOK} {
+				r := httptest.NewRecorder()
+				s.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
+				if r.Code != want || (want == http.StatusOK && r.Body.Len() != 0) {
+					t.Fatalf("request %d: status=%d body=%q, want status=%d", i+1, r.Code, r.Body.String(), want)
 				}
+			}
+			if modCalls.Load() != 2 {
+				t.Fatalf(".mod calls=%d, want 2", modCalls.Load())
 			}
 		})
 	}
@@ -776,7 +772,7 @@ func TestInfoCacheWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	defer cancelLeader()
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(leaderCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(leaderCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		leaderDone <- err
 	}()
 	receiveWithin(t, firstStarted, "leader request")
@@ -784,7 +780,7 @@ func TestInfoCacheWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	waiterCtx := &doneObservingContext{Context: context.Background(), observed: make(chan struct{})}
 	waiterDone := make(chan infoResult, 1)
 	go func() {
-		got, err := s.info(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		got, err := s.infos.get(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		waiterDone <- infoResult{info: got, err: err}
 	}()
 	receiveWithin(t, waiterCtx.observed, "waiter join")
@@ -820,7 +816,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		leaderDone <- err
 	}()
 	receiveWithin(t, firstStarted, "leader request")
@@ -830,7 +826,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 	waiterCtx := &doneObservingContext{Context: waiterBase, observed: make(chan struct{})}
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		waiterDone <- err
 	}()
 	receiveWithin(t, waiterCtx.observed, "waiter join")
@@ -843,7 +839,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 	if err := receiveWithin(t, leaderDone, "leader request"); err != nil {
 		t.Fatalf("leader error=%v", err)
 	}
-	if _, err := s.info(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"}); err != nil {
+	if _, err := s.infos.get(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if infoCalls.Load() != 1 {

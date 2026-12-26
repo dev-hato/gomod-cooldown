@@ -43,11 +43,8 @@ type Server struct {
 	logger   *log.Logger
 	verbose  bool
 
-	cacheMu           sync.Mutex
-	infos             map[string]cachedInfo
-	inflight          map[string]*infoCall
-	moduleAwareness   map[string]cachedModuleAwareness
-	awarenessInflight map[string]*moduleAwarenessCall
+	infos           *metadataCache[VersionInfo]
+	moduleAwareness *metadataCache[bool]
 }
 
 // exchange is one HTTP request the proxy is answering.
@@ -103,32 +100,19 @@ type keptVersions struct {
 	compatible compatibleVersion
 }
 
-type cachedInfo struct {
-	info VersionInfo
-	err  error
+// metadataCache shares each in-flight .info or .mod request among callers.
+// The two endpoints have different negative caching policies.
+type metadataCache[T any] struct {
+	mu      sync.Mutex
+	entries map[string]*metadataCall[T]
+	fetch   func(context.Context, module.Version) (T, error)
+	suffix  pathSuffix
 }
 
-type infoCall struct {
+type metadataCall[T any] struct {
 	done         chan struct{}
-	result       cachedInfo
-	retryWaiters bool
-}
-
-// callWait is the outcome of waiting for an in-flight upstream call. retry
-// reports that the caller must re-check the cache instead of using result.
-type callWait[T any] struct {
-	retry  bool
-	result T
-}
-
-type cachedModuleAwareness struct {
-	aware bool
-	err   error
-}
-
-type moduleAwarenessCall struct {
-	done         chan struct{}
-	result       cachedModuleAwareness
+	value        T
+	err          error
 	retryWaiters bool
 }
 
@@ -197,19 +181,22 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
-	return &Server{
-		upstream:          u,
-		client:            &client,
-		source:            cfg.Source,
-		cooldown:          cfg.Cooldown,
-		now:               cfg.Now,
-		logger:            cfg.Logger,
-		verbose:           cfg.Verbose,
-		infos:             make(map[string]cachedInfo),
-		inflight:          make(map[string]*infoCall),
-		moduleAwareness:   make(map[string]cachedModuleAwareness),
-		awarenessInflight: make(map[string]*moduleAwarenessCall),
-	}, nil
+	s := &Server{
+		upstream: u,
+		client:   &client,
+		source:   cfg.Source,
+		cooldown: cfg.Cooldown,
+		now:      cfg.Now,
+		logger:   cfg.Logger,
+		verbose:  cfg.Verbose,
+	}
+	s.infos = &metadataCache[VersionInfo]{
+		entries: make(map[string]*metadataCall[VersionInfo]), fetch: s.fetchInfo, suffix: ".info",
+	}
+	s.moduleAwareness = &metadataCache[bool]{
+		entries: make(map[string]*metadataCall[bool]), fetch: s.fetchModuleAwareness, suffix: ".mod",
+	}
+	return s, nil
 }
 
 // ServeHTTP keeps the two parameters required by http.Handler.
@@ -444,7 +431,7 @@ func (s *Server) filter(ctx context.Context, list moduleVersions) ([]string, err
 		return kept.versions, nil
 	}
 
-	aware, err := s.moduleAware(ctx, module.Version{Path: list.path, Version: string(kept.compatible)})
+	aware, err := s.moduleAwareness.get(ctx, module.Version{Path: list.path, Version: string(kept.compatible)})
 	if err != nil {
 		return nil, err
 	}
@@ -499,64 +486,57 @@ func (s *Server) allowed(m moduleInfo) (bool, error) {
 }
 
 func (s *Server) info(ctx context.Context, mod module.Version) (VersionInfo, error) {
+	return s.infos.get(ctx, mod)
+}
+
+// Closing done publishes the result to waiters. A nil done marks a cache hit.
+// Drop failed calls so later lookups can retry, except for a missing
+// .info file, which marks the version unavailable for this run.
+func (c *metadataCache[T]) get(ctx context.Context, mod module.Version) (T, error) {
 	key := availability.Key(mod)
 	for {
-		s.cacheMu.Lock()
-		c, ok := s.infos[key]
-		if ok {
-			s.cacheMu.Unlock()
-			return c.info, c.err
-		}
-		if call, exists := s.inflight[key]; exists {
-			s.cacheMu.Unlock()
+		c.mu.Lock()
+		call, exists := c.entries[key]
+		if !exists {
+			call = &metadataCall[T]{done: make(chan struct{})}
+			c.entries[key] = call
+			c.mu.Unlock()
 
-			wait, err := call.wait(ctx, mod)
-			if wait.retry {
+			call.value, call.err = c.fetch(ctx, mod)
+			c.mu.Lock()
+			if call.err != nil && !unavailableInfo(call.err) {
+				delete(c.entries, key)
+			}
+			call.retryWaiters = ctx.Err() != nil && errors.Is(call.err, ctx.Err())
+			close(call.done)
+			call.done = nil
+			c.mu.Unlock()
+			return call.value, call.err
+		}
+		done := call.done
+		c.mu.Unlock()
+		if done == nil {
+			return call.value, call.err
+		}
+
+		select {
+		case <-done:
+			// A canceled leader must not cancel another caller's live request.
+			if call.retryWaiters && ctx.Err() == nil {
 				continue
 			}
-			if err != nil {
-				return VersionInfo{}, err
-			}
-
-			return wait.result.info, wait.result.err
+			return call.value, call.err
+		case <-ctx.Done():
+			var zero T
+			return zero, fmt.Errorf("wait for %s for %s@%s: %w", c.suffix, mod.Path, mod.Version, ctx.Err())
 		}
-		call := &infoCall{done: make(chan struct{})}
-		s.inflight[key] = call
-		s.cacheMu.Unlock()
-
-		c = s.fetchInfo(ctx, mod)
-		s.cacheMu.Lock()
-		if c.err == nil || unavailableInfo(c.err) {
-			s.infos[key] = c
-		}
-		call.result = c
-		call.retryWaiters = ctx.Err() != nil && errors.Is(c.err, ctx.Err())
-		delete(s.inflight, key)
-		close(call.done)
-		s.cacheMu.Unlock()
-		return c.info, c.err
 	}
 }
 
-// wait waits for an in-flight .info call. The returned error reports only that
-// the wait itself failed, not an error carried by the cached result.
-func (call *infoCall) wait(ctx context.Context, mod module.Version) (callWait[cachedInfo], error) {
-	select {
-	case <-call.done:
-		if call.retryWaiters && ctx.Err() == nil {
-			return callWait[cachedInfo]{retry: true}, nil
-		}
-
-		return callWait[cachedInfo]{result: call.result}, nil
-	case <-ctx.Done():
-		return callWait[cachedInfo]{}, fmt.Errorf("wait for .info for %s@%s: %w", mod.Path, mod.Version, ctx.Err())
-	}
-}
-
-func (s *Server) fetchInfo(ctx context.Context, mod module.Version) cachedInfo {
+func (s *Server) fetchInfo(ctx context.Context, mod module.Version) (VersionInfo, error) {
 	p, err := pathSuffix(".info").versionEndpoint(mod)
 	if err != nil {
-		return cachedInfo{err: err}
+		return VersionInfo{}, err
 	}
 	resp, err := s.fetch(ctx, p)
 	if err == nil && resp.status != http.StatusOK {
@@ -569,78 +549,23 @@ func (s *Server) fetchInfo(ctx context.Context, mod module.Version) cachedInfo {
 	if err != nil {
 		err = fmt.Errorf("get .info for %s@%s: %w", mod.Path, mod.Version, err)
 	}
-	return cachedInfo{info: info, err: err}
+	return info, err
 }
 
-func (s *Server) moduleAware(ctx context.Context, mod module.Version) (bool, error) {
-	key := availability.Key(mod)
-	for {
-		s.cacheMu.Lock()
-		cached, ok := s.moduleAwareness[key]
-		if ok {
-			s.cacheMu.Unlock()
-			return cached.aware, cached.err
-		}
-		if call, exists := s.awarenessInflight[key]; exists {
-			s.cacheMu.Unlock()
-
-			wait, err := call.wait(ctx, mod)
-			if wait.retry {
-				continue
-			}
-			if err != nil {
-				return false, err
-			}
-
-			return wait.result.aware, wait.result.err
-		}
-		call := &moduleAwarenessCall{done: make(chan struct{})}
-		s.awarenessInflight[key] = call
-		s.cacheMu.Unlock()
-
-		cached = s.fetchModuleAwareness(ctx, mod)
-		s.cacheMu.Lock()
-		if cached.err == nil {
-			s.moduleAwareness[key] = cached
-		}
-		call.result = cached
-		call.retryWaiters = ctx.Err() != nil && errors.Is(cached.err, ctx.Err())
-		delete(s.awarenessInflight, key)
-		close(call.done)
-		s.cacheMu.Unlock()
-		return cached.aware, cached.err
-	}
-}
-
-// wait waits for an in-flight .mod call. The returned error reports only that
-// the wait itself failed, not an error carried by the cached result.
-func (call *moduleAwarenessCall) wait(ctx context.Context, mod module.Version) (callWait[cachedModuleAwareness], error) {
-	select {
-	case <-call.done:
-		if call.retryWaiters && ctx.Err() == nil {
-			return callWait[cachedModuleAwareness]{retry: true}, nil
-		}
-
-		return callWait[cachedModuleAwareness]{result: call.result}, nil
-	case <-ctx.Done():
-		return callWait[cachedModuleAwareness]{}, fmt.Errorf("wait for .mod for %s@%s: %w", mod.Path, mod.Version, ctx.Err())
-	}
-}
-
-func (s *Server) fetchModuleAwareness(ctx context.Context, mod module.Version) cachedModuleAwareness {
+func (s *Server) fetchModuleAwareness(ctx context.Context, mod module.Version) (bool, error) {
 	p, err := pathSuffix(".mod").versionEndpoint(mod)
 	if err != nil {
-		return cachedModuleAwareness{err: err}
+		return false, err
 	}
 	resp, err := s.fetch(ctx, p)
 	if err == nil && resp.status != http.StatusOK {
 		err = fmt.Errorf("upstream .mod for %s@%s returned %d", mod.Path, mod.Version, resp.status)
 	}
 	if err != nil {
-		return cachedModuleAwareness{err: fmt.Errorf("get .mod for %s@%s: %w", mod.Path, mod.Version, err)}
+		return false, fmt.Errorf("get .mod for %s@%s: %w", mod.Path, mod.Version, err)
 	}
 	legacy := fmt.Appendf(nil, "module %s\n", modfile.AutoQuote(mod.Path))
-	return cachedModuleAwareness{aware: !bytes.Equal(resp.body, legacy)}
+	return !bytes.Equal(resp.body, legacy), nil
 }
 
 func (suffix pathSuffix) endpoint(path string) (string, error) {

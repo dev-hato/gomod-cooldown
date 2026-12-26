@@ -350,6 +350,7 @@ func TestListLeavesHigherIncompatibleWhenLatestCompatibleIsEligible(t *testing.T
 func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
+			var modCalls atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/example.com/m/@v/list":
@@ -359,7 +360,11 @@ func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 				case "/example.com/m/@v/v2.0.0-preview.1+incompatible.info":
 					_, _ = io.WriteString(w, info("v2.0.0-preview.1+incompatible", now.Add(-30*24*time.Hour)))
 				case "/example.com/m/@v/v1.0.0.mod":
-					http.Error(w, http.StatusText(status), status)
+					if modCalls.Add(1) == 1 {
+						http.Error(w, http.StatusText(status), status)
+						return
+					}
+					_, _ = io.WriteString(w, "module example.com/m\n\ngo 1.24\n")
 				default:
 					http.NotFound(w, r)
 				}
@@ -371,6 +376,15 @@ func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 			s.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
 			if r.Code != http.StatusBadGateway {
 				t.Fatalf("status=%d body=%q", r.Code, r.Body.String())
+			}
+			// Unlike an unavailable .info, a missing .mod must be retried.
+			// Once it succeeds, only that successful result should be cached.
+			for range 2 {
+				retry := httptest.NewRecorder()
+				s.ServeHTTP(retry, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
+				if retry.Code != http.StatusOK || retry.Body.Len() != 0 || modCalls.Load() != 2 {
+					t.Fatalf("status=%d body=%q .mod calls=%d", retry.Code, retry.Body.String(), modCalls.Load())
+				}
 			}
 		})
 	}

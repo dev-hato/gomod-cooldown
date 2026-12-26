@@ -87,38 +87,30 @@ stdin、stdout、stderrを引き継ぎます。
 
 ## Private module
 
-有効な `GOPRIVATE` または `GONOPROXY` に一致するmoduleは、既存のGit/SSH認証を使い、
-常にcooldownの対象にします。private moduleのフィルタを無効にするフラグはありません。
+`GOPRIVATE` または `GONOPROXY` に一致するmoduleの更新候補も、常にcooldownの対象です。
+これを無効にするフラグはありません。
 
 ```sh
 export GOPRIVATE="github.com/your-org/*"
 gomod-cooldown --cooldown=14d -- go get -u -t ./...
 ```
 
-引用符で囲んだpatternの `*` にバックスラッシュは不要です。`direct` は `GOPROXY` の
-keywordであり、`GOPRIVATE` に追加する特別な値ではありません。
+引用符内の `*` にバックスラッシュは不要です。`direct` は `GOPROXY` にだけ指定します。
 
-commandをラップするたびに `go env` で有効な `GOPRIVATE`、`GONOPROXY`、`GONOSUMDB` を読み、
-保存済みのGo設定も反映します。前二者のどちらかに一致するmoduleは、`PATH` 上の
-別の `go` commandから `GOPROXY=direct` で取得し、呼び出し元のGit/SSH/GOAUTH設定を
-使います。認証は対話入力なしで成功するよう事前に設定してください。内部の取得には
-一時workspaceとmodule cacheを使い、終了時に削除します。内部のGo commandは
-インストール済みのtoolchainを使い、toolchainの自動ダウンロードは行いません。
-private依存がさらに新しいGoを要求する場合は、取得前に `PATH` 上のGoを更新してください。
+実行のたびに `go env` で保存済みの設定も含めた有効値を読み取ります。
+子プロセスにだけ `GONOPROXY=none` を設定してローカルproxyを通し、
+明示的に設定した場合も含めて `GONOSUMDB` にprivate moduleのパターンを追加します。
+private moduleのリクエストを公開プロキシやチェックサムデータベースに送ることはありません。
+public moduleは引き続き `--upstream` から取得します。
 
-ラップするcommandにだけ `GONOPROXY=none` を設定してローカルproxyを通し、
-`GONOSUMDB` にprivate対象のpatternを追加します。明示的な `GONOSUMDB` 設定にも
-追加します。wrapperはprivate moduleのrequestを公開upstreamやchecksum databaseへ
-送りません。public moduleは引き続き `--upstream` から取得します。呼び出し元の環境変数や
-保存済みのGo設定は変更しません。既存の `GONOPROXY` 設定でprivate moduleを社内proxyへ
-送っていた場合も、repositoryへ直接アクセスします。
+普段は社内プロキシを使う場合も、別の `go` コマンドが `GOPROXY=direct` でprivate moduleを取得します。
+対話入力なしで認証できるよう、Git、SSH、GOAUTHを設定してください。
+ツールチェーンを自動取得しないため、依存先の要件を満たすGoを `PATH` 上に用意してください。
+一時作業ディレクトリとモジュールキャッシュは終了時に削除します。
 
-private moduleの判定には `--time-source=combined` でもcommit timeを使います。
-公開Go indexからprivate moduleのfirst-cached timeは取得できません。そのため、古いcommitに
-付けた新しいtagは、すでに取得候補になる場合があります。exact version、pin済みversion、
-呼び出し元の既存module cacheについては、後述の制約が引き続き適用されます。
-Goのproxy protocolでは `/` を含むbranch名をqueryに使えません。その場合はcommit hashか
-canonical versionを指定してください。
+公開インデックスにprivate moduleの初回キャッシュ時刻がないため、`--time-source=combined` でも
+コミット時刻で判定します。古いコミットに付けた新しいタグはすぐに候補になることがあります。
+Goのプロキシ経由では `/` を含むブランチ名を指定できないため、コミットハッシュか正規のバージョンを指定してください。
 
 ## フィルタ対象
 
@@ -212,9 +204,6 @@ pseudo-versionのversion-specific endpointは引き続きダウンロードで�
 - `go get example.com/mod@v1.2.3` のようなexact requestは、version-specific proxy
   endpointを使います。 `go.mod` ですでにpinされたversionも同様です。そのため、cooldownでは
   保留されません。これは明示的なescape hatchとして意図した挙動です。
-- `GOPRIVATE` または `GONOPROXY` に一致するmoduleも常にローカルproxyを通し、repositoryへの
-  直接アクセスとcommit timeに基づいてdiscoveryをフィルタします。private moduleのフィルタを
-  無効にする設定はありません。
 - 対応するupstream GOPROXYは1つだけです。子プロセスにはローカルproxy URLだけを渡し、
   `,direct` や別proxyへのfallbackは追加しません。
 - module cacheに既存データがあれば、Go commandはnetwork requestを行わない場合が

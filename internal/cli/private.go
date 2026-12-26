@@ -3,9 +3,10 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +17,15 @@ import (
 
 	"github.com/dev-hato/gomod-cooldown/internal/availability"
 	"github.com/dev-hato/gomod-cooldown/internal/privateproxy"
+	"github.com/dev-hato/gomod-cooldown/internal/proxy"
 	"golang.org/x/mod/module"
 )
 
-const goSettingOff = "off"
+const (
+	goEnvKey     = "GOENV"
+	goSettingOff = "off"
+	onWindows    = runtime.GOOS == "windows"
+)
 
 type privateAccess struct {
 	patterns  string
@@ -36,17 +42,17 @@ func (p *privateAccess) close() error {
 }
 
 func newPrivateAccess(ctx context.Context, opts Options, env []string) (*privateAccess, error) {
-	upstream, err := url.Parse(opts.Upstream)
-	if err != nil || upstream.Host == "" || (upstream.Scheme != "http" && upstream.Scheme != "https") || upstream.User != nil || upstream.RawQuery != "" || upstream.Fragment != "" {
-		return nil, fmt.Errorf("invalid upstream URL %q", opts.Upstream)
+	upstream, err := proxy.ParseUpstream(opts.Upstream)
+	if err != nil {
+		return nil, fmt.Errorf("configure private module routing: %w", err)
 	}
 	goExecutable, err := exec.LookPath("go")
 	if err != nil {
 		return nil, fmt.Errorf("private module routing requires go on PATH: %w", err)
 	}
-	dir, err := os.MkdirTemp("", "gomod-cooldown-private-")
+	dir, err := makePrivateWorkspace()
 	if err != nil {
-		return nil, fmt.Errorf("create private module workspace: %w", err)
+		return nil, err
 	}
 	p := &privateAccess{dir: dir}
 	ready := false
@@ -59,12 +65,20 @@ func newPrivateAccess(ctx context.Context, opts Options, env []string) (*private
 	if err = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gomod-cooldown.invalid/private-fetch\n\ngo 1.18\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("initialize private module workspace: %w", err)
 	}
-	backendEnv, err := privateBackendEnvironment(env, dir)
+	backendEnv := withEnvironment(env, map[string]string{
+		"GO111MODULE": "on", "GOFLAGS": "-modcacherw", "GOWORK": goSettingOff, "GOTOOLCHAIN": "local",
+		"GOPROXY": "direct", "GOSUMDB": goSettingOff, "GOMODCACHE": filepath.Join(dir, "modcache"),
+		"TMPDIR": filepath.Dir(dir),
+	})
+	settings, err := privateGoSettings(ctx, goExecutable, backendEnv, opts.UpstreamTimeout)
 	if err != nil {
 		return nil, err
 	}
-	settings, err := privateGoSettings(ctx, goExecutable, dir, backendEnv, opts.UpstreamTimeout)
-	if err != nil {
+	// Recomputing the default GOENV from an absolute HOME can change how Go resolves ".." across a symlink.
+	if path := settings.GOENV; path != "" && !filepath.IsAbs(path) {
+		backendEnv = withEnvironment(backendEnv, map[string]string{goEnvKey: path})
+	}
+	if err := resolveBackendPaths(backendEnv); err != nil {
 		return nil, err
 	}
 	p.patterns = joinPatterns(settings.GOPRIVATE, settings.GONOPROXY)
@@ -72,7 +86,7 @@ func newPrivateAccess(ctx context.Context, opts Options, env []string) (*private
 		"GONOPROXY": "none",
 		// The outer Go command also verifies downloads. Keep routed private paths
 		// off the public checksum database, including when GONOSUMDB was explicit.
-		"GONOSUMDB": joinPatterns(settings.GONOSUMDB, p.patterns),
+		"GONOSUMDB": joinPatterns(settings.GONOSUMDB, settings.GOPRIVATE, settings.GONOPROXY),
 	})
 	p.transport = privateTransport{
 		patterns: p.patterns,
@@ -86,42 +100,56 @@ func newPrivateAccess(ctx context.Context, opts Options, env []string) (*private
 	return p, nil
 }
 
-func privateBackendEnvironment(env []string, dir string) ([]string, error) {
-	overrides := map[string]string{
-		"GO111MODULE": "on", "GOFLAGS": "-modcacherw", "GOWORK": goSettingOff, "GOTOOLCHAIN": "local",
-		"GOPROXY": "direct", "GOSUMDB": goSettingOff, "GOMODCACHE": filepath.Join(dir, "modcache"),
-	}
-	// Resolve GOENV before the settings probe and VCS commands change directories.
-	// Like os/exec, use the last assignment and match names case-insensitively on Windows.
-	for _, entry := range slices.Backward(env) {
-		key, value, found := strings.Cut(entry, "=")
-		isGoEnv := key == "GOENV" || (runtime.GOOS == "windows" && strings.EqualFold(key, "GOENV"))
-		if !found || !isGoEnv {
-			continue
+func makePrivateWorkspace() (string, error) {
+	tempDir := os.TempDir()
+	if !filepath.IsAbs(tempDir) {
+		absolute, err := resolveCallerPath(tempDir)
+		if err != nil {
+			return "", err
 		}
-		if value != "" && value != goSettingOff && !filepath.IsAbs(value) {
-			path, err := resolveCallerGoEnv(value)
-			if err != nil {
-				return nil, err
-			}
-			overrides["GOENV"] = path
-		}
-		break
+		tempDir = absolute
 	}
-	return withEnvironment(env, overrides), nil
+	tempDir, err := filepath.EvalSymlinks(tempDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve private module temporary directory: %w", err)
+	}
+	dir, err := os.MkdirTemp(tempDir, "gomod-cooldown-private-")
+	if err != nil {
+		return "", fmt.Errorf("create private module workspace: %w", err)
+	}
+	return dir, nil
 }
 
-func resolveCallerGoEnv(path string) (string, error) {
-	if runtime.GOOS == "windows" {
+func resolveBackendPaths(backend []string) error {
+	for i, entry := range backend {
+		key, value, _ := strings.Cut(entry, "=")
+		if onWindows {
+			key = strings.ToUpper(key)
+		}
+		settingsPath := key == goEnvKey || key == "HOME" || (onWindows && key == "APPDATA")
+		if !settingsPath || value == "" || filepath.IsAbs(value) || (key == goEnvKey && value == goSettingOff) {
+			continue
+		}
+		path, err := resolveCallerPath(value)
+		if err != nil {
+			return err
+		}
+		backend[i] = key + "=" + path
+	}
+	return nil
+}
+
+func resolveCallerPath(path string) (string, error) {
+	if onWindows {
 		absolute, err := filepath.Abs(path)
 		if err != nil {
-			return "", fmt.Errorf("resolve relative GOENV: %w", err)
+			return "", fmt.Errorf("resolve relative path: %w", err)
 		}
 		return absolute, nil
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
-		return "", fmt.Errorf("resolve relative GOENV: %w", err)
+		return "", fmt.Errorf("resolve relative path: %w", err)
 	}
 	// Preserve path components so the filesystem resolves symlinks before "..".
 	separator := string(filepath.Separator)
@@ -129,24 +157,22 @@ func resolveCallerGoEnv(path string) (string, error) {
 }
 
 type goPrivateSettings struct {
+	GOENV     string
 	GOPRIVATE string
 	GONOPROXY string
 	GONOSUMDB string
 }
 
-func privateGoSettings(ctx context.Context, executable, dir string, env []string, timeout time.Duration) (goPrivateSettings, error) {
+func privateGoSettings(ctx context.Context, executable string, env []string, timeout time.Duration) (goPrivateSettings, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "env", "-json", "GOPRIVATE", "GONOPROXY", "GONOSUMDB")
-	cmd.Dir, cmd.Env = dir, env
+	cmd := exec.CommandContext(ctx, executable, "env", "-json", goEnvKey, "GOPRIVATE", "GONOPROXY", "GONOSUMDB")
+	cmd.Env = env
 	cmd.WaitDelay = time.Second
 	body, err := cmd.Output()
-	if err != nil {
-		return goPrivateSettings{}, fmt.Errorf("read private module Go settings: %w", err)
-	}
 	var settings goPrivateSettings
-	if err = json.Unmarshal(body, &settings); err != nil {
-		return settings, fmt.Errorf("decode private module Go settings: %w", err)
+	if err != nil || json.Unmarshal(body, &settings) != nil {
+		return goPrivateSettings{}, errors.New("failed to read private module settings from go env")
 	}
 	return settings, nil
 }
@@ -207,13 +233,13 @@ func (s privateAvailability) AvailableAt(query availability.Query) (availability
 }
 
 func joinPatterns(patterns ...string) string {
-	var nonempty []string
+	var unique []string
 	for _, pattern := range patterns {
-		if pattern != "" {
-			nonempty = append(nonempty, pattern)
+		if pattern != "" && !slices.Contains(unique, pattern) {
+			unique = append(unique, pattern)
 		}
 	}
-	return strings.Join(nonempty, ",")
+	return strings.Join(unique, ",")
 }
 
 func withEnvironment(env []string, overrides map[string]string) []string {
@@ -224,12 +250,7 @@ func withEnvironment(env []string, overrides map[string]string) []string {
 			result = append(result, entry)
 		}
 	}
-	keys := make([]string, 0, len(overrides))
-	for key := range overrides {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(overrides)) {
 		result = append(result, key+"="+overrides[key])
 	}
 	return result

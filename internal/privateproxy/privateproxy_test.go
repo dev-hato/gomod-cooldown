@@ -140,27 +140,13 @@ func readBackend(t *testing.T, b *Backend, suffix string) []byte {
 
 func TestBackendUntaggedListAndLatest(t *testing.T) {
 	b := gitBackend(t, false)
-	escaped, _ := module.EscapePath(fixtureModule)
-	for _, kind := range []string{"/@v/list", "/@latest"} {
-		resp, err := b.RoundTrip(httptest.NewRequest(http.MethodGet, "/"+escaped+kind, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s status=%d body=%s err=%v", kind, resp.StatusCode, body, err)
-		}
-		if kind == "/@v/list" {
-			if len(body) != 0 {
-				t.Fatalf("untagged list=%q", body)
-			}
-		} else {
-			var result goModule
-			if err := json.Unmarshal(body, &result); err != nil || !module.IsPseudoVersion(result.Version) {
-				t.Fatalf("latest=%s err=%v", body, err)
-			}
-		}
+	if body := readBackend(t, b, "/@v/list"); len(body) != 0 {
+		t.Fatalf("untagged list=%q", body)
+	}
+	var result goModule
+	body := readBackend(t, b, "/@latest")
+	if err := json.Unmarshal(body, &result); err != nil || !module.IsPseudoVersion(result.Version) {
+		t.Fatalf("latest=%s err=%v", body, err)
 	}
 }
 
@@ -197,10 +183,25 @@ func TestBackendRequiresIsolatedDirectory(t *testing.T) {
 	}
 }
 
+func TestMissingModuleIgnoresPathNames(t *testing.T) {
+	for _, message := range []string{
+		"github.com/org/authentication-test@v1.0.0: unknown revision v1.0.0",
+		"github.com/cooldown-test/authentication/nested: missing nested/go.mod at revision nested/v1.0.0",
+		"go: module github.com/org/repo/forbidden: no matching versions for query \"latest\"",
+		"github.com/org/unauthorized/pkg: missing pkg/go.mod at revision pkg/v1.0.0",
+	} {
+		if !missingModule(message) {
+			t.Errorf("missing module became operational failure: %s", message)
+		}
+	}
+}
+
 func TestMissingModuleKeepsOperationalErrors(t *testing.T) {
 	for _, message := range []string{
 		"git ls-remote: exit status 128: Repository not found.",
 		"unknown revision v1.0.0: authentication failed",
+		"404 Not Found: 401 Unauthorized.\n",
+		"404 Not Found: 403 Forbidden",
 		"404 Not Found: terminal prompts disabled",
 		"dial tcp: network unavailable", "context deadline exceeded",
 		"GOVCS disallows using git for private module",
@@ -226,17 +227,10 @@ func TestBackendCanceledRequest(t *testing.T) {
 
 func TestBackendServesFutureToolchainModule(t *testing.T) {
 	b := gitBackendWithGoVersion(t, true, "999.0")
-	escaped, _ := module.EscapePath(fixtureModule)
 	for _, suffix := range []string{"/@v/list", "/@latest", "/@v/v1.1.0.info", "/@v/v1.1.0.mod"} {
 		t.Run(suffix, func(t *testing.T) {
-			resp, err := b.RoundTrip(httptest.NewRequest(http.MethodGet, "/"+escaped+suffix, nil))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != http.StatusOK || len(body) == 0 {
-				t.Fatalf("status=%d body=%s err=%v", resp.StatusCode, body, err)
+			if body := readBackend(t, b, suffix); len(body) == 0 {
+				t.Fatal("empty metadata response")
 			}
 		})
 	}
@@ -336,11 +330,6 @@ func gitBackendWithGoVersion(t *testing.T, tags bool, goVersion string) *Backend
 	backend := New(Config{Dir: work, Env: env})
 	// New must own its environment even when the caller reuses its slice.
 	env[slices.Index(env, "GOPROXY=direct")] = "GOPROXY=off"
-	t.Cleanup(func() {
-		if err := os.RemoveAll(root); err != nil {
-			t.Errorf("remove private cache: %v", err)
-		}
-	})
 	return backend
 }
 

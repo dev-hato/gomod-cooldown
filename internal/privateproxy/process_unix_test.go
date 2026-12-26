@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,7 +17,48 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/dev-hato/gomod-cooldown/internal/availability"
+	"github.com/dev-hato/gomod-cooldown/internal/proxy"
 )
+
+func TestPrivateCommandErrorsStayOutOfResponsesAndLogs(t *testing.T) {
+	for _, tc := range []struct{ path, script string }{
+		{"/@v/list", `echo '404 Not Found: authentication failed for dummy-secret' >&2; exit 1`},
+		{"/@latest", `echo '{"Error":{"Err":"unauthorized: dummy-secret"}}'`},
+		{"/@v/v1.0.0.zip", `echo '{"Error":"requires go >= 999.0 (dummy-secret)"}'; exit 1`},
+		{"/@v/v1.0.0.info", `printf 'unknown revision v1.0.0%*s' 16777216 '' >&2; exit 1`},
+		{"/@v/v1.0.0.mod", `printf '{"Error":"unknown revision v1.0.0"}%*s' 16777216 ''`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			dir := t.TempDir()
+			helper := filepath.Join(dir, "fake-go")
+			if err := os.WriteFile(helper, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var logs strings.Builder
+			backend := New(Config{GoExecutable: helper, Dir: dir})
+			server, err := proxy.New(proxy.Config{
+				Upstream: "https://proxy.example", Client: &http.Client{Transport: backend},
+				Source: availability.CommitTimeSource{}, Cooldown: time.Hour,
+				Logger: log.New(&logs, "", 0), Verbose: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			server.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/example.com/mod"+tc.path, nil))
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d, want 502", rec.Code)
+			}
+			for _, output := range []string{rec.Body.String(), logs.String()} {
+				if !strings.Contains(output, "private module lookup") || strings.Contains(output, "dummy-secret") {
+					t.Errorf("unexpected proxy diagnostic: %q", output)
+				}
+			}
+		})
+	}
+}
 
 func TestBackendCancellationStopsDescendants(t *testing.T) {
 	dir := t.TempDir()

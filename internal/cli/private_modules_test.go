@@ -14,10 +14,10 @@ import (
 	"time"
 )
 
-const privateIntegrationModulePath = "github.com/Goryudyuma/private-test"
+const privateIntegrationModulePath = "github.com/Goryudyuma/authentication-test"
 
 func TestGoCommandFiltersPrivateModulesByDefault(t *testing.T) {
-	for _, settings := range []string{"GOPRIVATE", "GONOPROXY", "GOENV", "relative GOENV", "GONOPROXY none"} {
+	for _, settings := range []string{"GOPRIVATE", "GONOPROXY", "GOENV", "relative GOENV and TMPDIR", "GONOPROXY none"} {
 		t.Run(settings, func(t *testing.T) {
 			configurePrivateIntegrationGo(t)
 			switch settings {
@@ -42,14 +42,17 @@ func TestGoCommandFiltersPrivateModulesByDefault(t *testing.T) {
 				importPath += "/subpkg/nested"
 			}
 			dir := writeIntegrationModuleFor(t, privateIntegrationModulePath, "v1.0.0", importPath)
-			if settings == "relative GOENV" {
-				writeFile(t, filepath.Join(dir, "go.env"), []byte("GOPRIVATE=github.com/Goryudyuma/*\n"))
+			if settings == "relative GOENV and TMPDIR" {
 				t.Chdir(dir)
+				writeFile(t, "go.env", []byte("GOPRIVATE=github.com/Goryudyuma/*\n"))
 				t.Setenv("GOENV", "go.env")
+				if err := os.Mkdir("tmp", 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMPDIR", "tmp")
 			}
 
-			code, stdout, stderr := runPrivateGoThroughCooldown(t, p.server.URL, dir,
-				"list", "-m", "-versions", privateIntegrationModulePath)
+			code, stdout, stderr := runPrivateGoThroughCooldown(t, p.server.URL, dir, "list", "-m", "-versions", privateIntegrationModulePath)
 			if code != 0 {
 				t.Fatalf("list exit=%d stderr=%s upstream requests=%v", code, stderr, p.allRequests())
 			}
@@ -66,8 +69,7 @@ func TestGoCommandFiltersPrivateModulesByDefault(t *testing.T) {
 				t.Fatalf("required version=%q, want v1.1.0", got)
 			}
 
-			code, _, stderr = runPrivateGoThroughCooldown(t, p.server.URL, dir,
-				"mod", "download", privateIntegrationModulePath+"@v1.2.0")
+			code, _, stderr = runPrivateGoThroughCooldown(t, p.server.URL, dir, "mod", "download", privateIntegrationModulePath+"@v1.2.0")
 			if code != 0 {
 				t.Fatalf("explicit recent download exit=%d stderr=%s", code, stderr)
 			}
@@ -79,14 +81,51 @@ func TestGoCommandFiltersPrivateModulesByDefault(t *testing.T) {
 	}
 }
 
+func TestPrivateRoutingWithRelativeHome(t *testing.T) {
+	if onWindows || runtime.GOOS == "plan9" {
+		t.Skip("Go settings on this platform do not use HOME")
+	}
+	configurePrivateIntegrationGo(t)
+	dir := writeIntegrationModuleFor(t, privateIntegrationModulePath, "v1.0.0", privateIntegrationModulePath)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(link)
+	if err := os.Mkdir("../temp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", "../temp")
+	t.Setenv("GOENV", "")
+	t.Setenv("GOVCS", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "..")
+	config, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(config, "go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(os.Getenv("HOME"), ".gitconfig"), readFile(t, os.Getenv("GIT_CONFIG_GLOBAL")))
+	if err := os.Unsetenv("GIT_CONFIG_GLOBAL"); err != nil {
+		t.Fatal(err)
+	}
+	for _, policy := range []string{"*:git", "*:off"} {
+		writeFile(t, filepath.Join(config, "go", "env"), []byte("GOPRIVATE=github.com/Goryudyuma/*\nGOVCS="+policy+"\n"))
+		p := newRecordingModuleProxy(t, nil)
+		code, _, stderr := runPrivateGoThroughCooldown(t, p.server.URL, dir, "list", "-m", "-versions", privateIntegrationModulePath)
+		if (code == 0) != (policy == "*:git") || len(p.allRequests()) != 0 {
+			t.Fatalf("GOVCS=%s list exit=%d stderr=%s upstream requests=%v", policy, code, stderr, p.allRequests())
+		}
+	}
+}
+
 func TestPrivateFilteringCannotBeDisabled(t *testing.T) {
 	for _, option := range []string{"--include-private=false", "--include-private=true", "--include-private"} {
 		t.Run(option, func(t *testing.T) {
 			args := []string{option, "--", "must-not-run"}
 			var stdout, stderr lockedBuffer
-			if _, err := Parse(args); err == nil {
-				t.Fatalf("Parse accepted removed option %q", option)
-			}
 			code := Run(context.Background(), Invocation{Args: args, Stdout: &stdout, Stderr: &stderr})
 			if code != 2 || !strings.Contains(stderr.String(), "flag provided but not defined: -include-private") {
 				t.Fatalf("Run(%q) exit=%d stderr=%s, want unknown-flag usage error", option, code, stderr.String())

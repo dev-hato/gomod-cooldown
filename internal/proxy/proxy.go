@@ -170,14 +170,23 @@ func (m moduleInfo) info() VersionInfo {
 	return VersionInfo{Version: m.module.Version, Time: m.time}
 }
 
+// ParseUpstream validates the proxy URL without echoing credentials in errors.
+func ParseUpstream(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid upstream URL")
+	}
+	return u, nil
+}
+
 // New validates configuration and creates a proxy server.
 func New(cfg Config) (*Server, error) {
 	if cfg.Cooldown <= 0 {
 		return nil, errors.New("cooldown must be positive")
 	}
-	u, err := url.Parse(cfg.Upstream)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("invalid upstream URL %q", cfg.Upstream)
+	u, err := ParseUpstream(cfg.Upstream)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Source == nil {
 		return nil, errors.New("availability source is required")

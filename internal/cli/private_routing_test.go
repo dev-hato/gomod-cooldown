@@ -18,6 +18,26 @@ import (
 	"golang.org/x/mod/module"
 )
 
+func TestRunHidesInvalidUpstream(t *testing.T) {
+	var stderr bytes.Buffer
+	code := Run(t.Context(), Invocation{
+		Args:   []string{"--upstream=https://user:dummy-secret@proxy.example", "--", "must-not-run"},
+		Stderr: &stderr,
+	})
+	if code != 1 || !strings.Contains(stderr.String(), "invalid upstream URL") || strings.Contains(stderr.String(), "dummy-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestGoEnvFailureIsASetupError(t *testing.T) {
+	t.Setenv("GOROOT", filepath.Join(t.TempDir(), "dummy-secret"))
+	var stderr bytes.Buffer
+	code := runProcessHelper(t, nil, io.Discard, &stderr, "exit", "37")
+	if code != 1 || !strings.Contains(stderr.String(), "go env") || strings.Contains(stderr.String(), "dummy-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr.String())
+	}
+}
+
 func TestRunDoesNotStartChildWithoutPrivateRouting(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -259,12 +279,15 @@ func checkPrivateGoSettings(t *testing.T, goExecutable string, test privateSetti
 	if module.MatchPrefixPatterns(access.patterns, "sum-only.example/repo") || module.MatchPrefixPatterns(access.patterns, "public.example/repo") {
 		t.Errorf("patterns=%q unexpectedly route a public module", access.patterns)
 	}
-	settings, err := privateGoSettings(t.Context(), goExecutable, access.dir, access.childEnv, 10*time.Second)
+	settings, err := privateGoSettings(t.Context(), goExecutable, access.childEnv, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if settings.GONOPROXY != "none" {
 		t.Errorf("child GONOPROXY=%q, want none", settings.GONOPROXY)
+	}
+	if strings.Count(settings.GONOSUMDB, settings.GOPRIVATE) != 1 {
+		t.Errorf("child GONOSUMDB=%q, want a single copy of GOPRIVATE=%q", settings.GONOSUMDB, settings.GOPRIVATE)
 	}
 	for _, path := range test.wantNoSums {
 		if !module.MatchPrefixPatterns(settings.GONOSUMDB, path) {
@@ -307,7 +330,7 @@ func TestPrivateAccessCloseRemovesNestedCache(t *testing.T) {
 	}
 }
 
-func TestResolveCallerGoEnvPreservesSymlinkParent(t *testing.T) {
+func TestResolveCallerPathPreservesSymlinkParent(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows normalizes parent segments before traversing symlinks")
 	}
@@ -322,7 +345,7 @@ func TestResolveCallerGoEnvPreservesSymlinkParent(t *testing.T) {
 	const settings = "GOPRIVATE=private.example/*\n"
 	writeFile(t, filepath.Join(dir, "real", "go.env"), []byte(settings))
 	t.Chdir(dir)
-	path, err := resolveCallerGoEnv("link/../go.env")
+	path, err := resolveCallerPath("link/../go.env")
 	if err != nil {
 		t.Fatal(err)
 	}

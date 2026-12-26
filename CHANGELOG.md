@@ -14,6 +14,9 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Apply the cooldown to private modules matching `GOPRIVATE` or `GONOPROXY`.
+  Discovery uses commit time and direct repository access. Running a wrapped
+  command now requires `go` on `PATH`.
 - Recommend module-root updates with `go get -u -t ./...` followed by
   `go mod tidy`, avoiding `go get -u all` package-graph failures.
 - Pin release-critical lint and vulnerability-analysis tooling in CI.
@@ -22,6 +25,8 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Keep rejected upstream URLs and private command output out of diagnostics.
+- Reject private lookups if stdout or stderr exceeds 16 MiB.
 - Honor relative `GOENV` paths when routing private modules.
 - Forward process signals and preserve meaningful child-process exit behavior.
 - Parse fractional day durations consistently with `d` defined as exactly 24

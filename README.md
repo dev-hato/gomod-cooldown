@@ -95,42 +95,32 @@ child process inherits the caller's stdin, stdout, and stderr.
 
 ## Private modules
 
-Modules matching the effective `GOPRIVATE` or `GONOPROXY` settings are always
-included in cooldown filtering, using your existing Git/SSH authentication.
-There is no flag to disable private-module filtering.
+The cooldown always applies to discovery for modules matching `GOPRIVATE`
+or `GONOPROXY`. There is no opt-out flag.
 
 ```sh
 export GOPRIVATE="github.com/your-org/*"
 gomod-cooldown --cooldown=14d -- go get -u -t ./...
 ```
 
-Quoted patterns do not need a backslash before `*`. `direct` is a `GOPROXY`
-keyword, not a special value to append to `GOPRIVATE`.
+Leave `*` unescaped inside quotes. Use `direct` only with `GOPROXY`.
 
-Every wrapped run reads the effective `GOPRIVATE`, `GONOPROXY`, and `GONOSUMDB` with
-`go env`, including saved Go configuration. Modules matching either of the
-first two settings are fetched by a separate `go` command on `PATH`, using
-`GOPROXY=direct` and the caller's Git/SSH/GOAUTH configuration. Authentication
-must already work without an interactive prompt. A temporary workspace and
-module cache keep these internal lookups separate from the caller's module;
-they are removed at exit. Each internal Go command uses the installed toolchain
-without automatic toolchain downloads. If a private dependency requires a newer
-Go version, upgrade the `go` on `PATH` before downloading it through the wrapper.
+Each run reads the effective settings with `go env`, including saved values.
+For the child only, it sets `GONOPROXY=none` to route requests through the
+local proxy and adds private patterns to `GONOSUMDB`, even when explicitly set.
+Private requests never go to the public upstream or checksum database.
+Public modules still use `--upstream`.
 
-For the wrapped command only, `GONOPROXY=none` sends requests through the local
-proxy, and the private patterns are added to `GONOSUMDB`, including when it was
-explicitly configured. Private module requests are never forwarded to the
-public upstream or checksum database by the wrapper. Public modules continue to
-use `--upstream`. The caller's environment and saved Go settings are unchanged.
-Private modules use direct repository access even when an existing `GONOPROXY`
-override would normally route them through a corporate proxy.
+A separate `go` command fetches private modules with `GOPROXY=direct`,
+even if you normally use a corporate proxy. Configure Git, SSH or GOAUTH for
+noninteractive access. The `go` on `PATH` must satisfy private dependencies
+because automatic toolchain downloads are disabled. The temporary workspace
+and module cache are removed on exit.
 
-Private modules use commit time, including with `--time-source=combined`;
-the public Go index cannot supply their first-cached time. A new tag on an old
-commit can therefore already be eligible. Exact versions, pinned versions,
-and the caller's existing module cache retain the limitations described below.
-Go's proxy protocol cannot query branch names containing `/`; use a commit hash
-or canonical version for those branches.
+The public index lacks private cache timestamps, so private modules use
+commit time even with `--time-source=combined`. A new tag on an old commit
+can already be eligible. For branch names containing `/`, use a commit hash
+or canonical version because the proxy protocol cannot query those names.
 
 ## What is filtered
 
@@ -234,9 +224,6 @@ version-specific endpoints.
   version-specific proxy endpoints. A version already pinned in `go.mod` does
   too. So it is not held back by the cooldown. This is intentional and
   provides an explicit escape hatch.
-- Modules matching `GOPRIVATE` or `GONOPROXY` always use the local proxy for
-  discovery filtering, with direct repository access and commit times. There
-  is no private-module filtering opt-out.
 - Exactly one upstream GOPROXY is supported. The child receives only the local
   proxy URL; no `,direct` or secondary-proxy fallback is added.
 - The module cache may satisfy a command without a network request. Use a fresh

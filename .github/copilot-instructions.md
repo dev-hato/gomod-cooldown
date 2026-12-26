@@ -40,7 +40,9 @@ Working correctly is not enough.
 - Keep the local proxy bound to loopback only.
   Treat requests from the child as untrusted too, and never let a crafted request path reach a different upstream host or escape the configured upstream path.
 - Start the child directly with its original argv, never through a shell.
-  Change only `GOPROXY` in its environment.
+  Set only `GOPROXY`, `GONOPROXY=none` and `GONOSUMDB` in its environment.
+  Preserve existing checksum exclusions and add private patterns.
+  Never forward modules matching `GOPRIVATE` or `GONOPROXY` to a public proxy.
 - Do not leak credentials or secrets (for example, upstream URL userinfo or environment values) in logs or error messages.
 - In GitHub Actions workflows and scripts, keep values from outside inside their string or code:
   - Do not embed `${{ }}` values directly in `run:`; pass them via `env:`.

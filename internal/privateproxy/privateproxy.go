@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -210,13 +211,22 @@ func cacheFileResponse(req *http.Request, path, contentType string) (*http.Respo
 	return response(req, http.StatusOK, contentType, file, info.Size()), nil
 }
 
-type commandError struct {
-	message string
-	err     error
-}
+var (
+	errMissingModule = errors.New("private module or version not found")
+	authFailure      = regexp.MustCompile(`(^|[\s:(])(authentication|unauthorized|forbidden)([:),!]|\.?($|\s))`)
+	requiredGo       = regexp.MustCompile(`\brequires go >= [0-9]{1,3}\.[0-9]{1,3}(\.[0-9]{1,3})?\b`)
+)
 
-func (e *commandError) Error() string { return "private module lookup: " + e.message }
-func (e *commandError) Unwrap() error { return e.err }
+const maxCommandOutput = 16 << 20
+
+type commandOutput []byte
+
+func (out *commandOutput) Write(p []byte) (int, error) {
+	// Keep one extra byte to detect overflow while draining the subprocess pipe.
+	n := min(len(p), maxCommandOutput+1-len(*out))
+	*out = append(*out, p[:n]...)
+	return len(p), nil
+}
 
 func (b *Backend) run(ctx context.Context, args []string, result *goModule) error {
 	//nolint:gosec // Executable is configured by the caller; validated module queries are separate arguments.
@@ -224,32 +234,35 @@ func (b *Backend) run(ctx context.Context, args []string, result *goModule) erro
 	cmd.Dir, cmd.Env = b.dir, b.env
 	cmd.WaitDelay = time.Second
 	prepareCommand(cmd)
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr commandOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return fmt.Errorf("private module lookup: %w", ctx.Err())
 	}
-	if err != nil {
-		// Download failures are reported as JSON on stdout; list failures use
-		// stderr. Preserve partial download metadata when Go reports it.
-		_ = json.Unmarshal(stdout.Bytes(), result)
-		message := strings.TrimSpace(stderr.String())
-		if failure := result.errorMessage(); failure != "" {
-			message = failure
+	if len(stdout) > maxCommandOutput || len(stderr) > maxCommandOutput {
+		return errors.New("private module lookup exceeded output limit")
+	}
+	// A failed download may still report a verified archive in its JSON.
+	if decodeErr := json.Unmarshal(stdout, result); err == nil && decodeErr != nil {
+		return errors.New("invalid private module metadata")
+	}
+	message := result.errorMessage()
+	if message == "" {
+		if err == nil {
+			return nil
 		}
-		if message == "" {
-			message = err.Error()
-		}
-		return &commandError{message: message, err: err}
+		message = string(stderr)
 	}
-	if err := json.Unmarshal(stdout.Bytes(), result); err != nil {
-		return fmt.Errorf("decode private module metadata: %w", err)
+
+	// Go and Git diagnostics may contain credentials. Only expose the required Go version.
+	if missingModule(message) {
+		return errMissingModule
 	}
-	if failure := result.errorMessage(); failure != "" {
-		return &commandError{message: failure}
+	if requirement := requiredGo.FindString(message); requirement != "" {
+		return errors.New("private module lookup: " + requirement)
 	}
-	return nil
+	return errors.New("private module lookup failed")
 }
 
 func (m *goModule) errorMessage() string {
@@ -269,9 +282,8 @@ func (m *goModule) errorMessage() string {
 }
 
 func commandResponse(req *http.Request, err error) (*http.Response, error) {
-	var commandErr *commandError
-	if errors.As(err, &commandErr) && missingModule(commandErr.message) {
-		return textResponse(req, http.StatusNotFound, "private module or version not found\n"), nil
+	if errors.Is(err, errMissingModule) {
+		return textResponse(req, http.StatusNotFound, errMissingModule.Error()+"\n"), nil
 	}
 	// Operational and authentication failures must not become 404s: Go may
 	// otherwise continue resolving a different package prefix after a failure.
@@ -280,7 +292,10 @@ func commandResponse(req *http.Request, err error) (*http.Response, error) {
 
 func missingModule(message string) bool {
 	message = strings.ToLower(message)
-	for _, marker := range []string{"authentication", "permission denied", "could not read username", "could not read password", "terminal prompts disabled", "unauthorized", "forbidden"} {
+	if authFailure.MatchString(message) {
+		return false
+	}
+	for _, marker := range []string{"permission denied", "could not read username", "could not read password", "terminal prompts disabled"} {
 		if strings.Contains(message, marker) {
 			return false
 		}
@@ -290,10 +305,7 @@ func missingModule(message string) bool {
 			return true
 		}
 	}
-	if strings.Contains(message, "missing ") && strings.Contains(message, "/go.mod at revision ") {
-		return true
-	}
-	return false
+	return strings.Contains(message, "missing ") && strings.Contains(message, "/go.mod at revision ")
 }
 
 func textResponse(req *http.Request, status int, body string) *http.Response {

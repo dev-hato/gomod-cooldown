@@ -2,34 +2,33 @@
 
 [English](README.md)
 
-`gomod-cooldown` は、新しく利用可能になったGo module versionを、設定したcooldown期間が
-過ぎるまで依存関係更新の候補から外すCLIです。一時的にloopback限定のGOPROXYを起動し、
-version discoveryだけをフィルタしてからコマンドを実行し、終了時にproxyを停止します。
+`gomod-cooldown` は、一定期間が過ぎるまで新しい Go モジュールのバージョンを更新候補から外す CLI です。
+コマンドの実行中だけループバックアドレスで GOPROXY を起動し、更新候補を絞り込みます。
 
-> このツールは依存関係更新中のversion discoveryをフィルタします。明示指定した
-> versionや、すでにpinされているversionのダウンロードを禁止するものではありません。
+> バージョンを明示した場合や `go.mod` ですでに固定している場合は、待機期間中もダウンロードできます。
+> セキュリティ更新には引き続き Dependabot などを併用してください。
 
-これは運用を補助するツールであり、セキュリティ境界やダウンロード遮断proxyでは
-ありません。
-Go projectまたはGoogleと提携・承認・スポンサー関係はありません。
+[絞り込みの仕組み](#絞り込みの仕組み) · [時刻の判定](#時刻の判定) · [トラブルシューティング](#トラブルシューティング) · [開発への参加](CONTRIBUTING.md)
 
 ## インストール
 
-`gomod-cooldown` のbuildとinstallにはGo ${GO_VERSION}以降が必要です。
-
-公開済みの最新stable releaseをinstallします。
+Go ${GO_VERSION} 以降を用意し、このリポジトリのルートで実行します。
 
 ```sh
-go install github.com/dev-hato/gomod-cooldown/cmd/gomod-cooldown@latest
+go install ./cmd/gomod-cooldown
+gomod-cooldown --help
 ```
 
-再現可能な環境にするには、`latest` を使いたい公開済みのexact versionに置き換えてください。
-`@latest` は最新のtag付きstable releaseを選び、stable releaseが1つもない場合だけ
-prereleaseを候補にします。
+インストール先を `PATH` に追加してください。`go env GOBIN` が空なら、最初の GOPATH エントリーの `bin` ディレクトリが該当します。
+インストールせずにビルドするには `go build ./cmd/gomod-cooldown` を実行します。
 
-チェックアウトしたソースからは、`go build ./cmd/gomod-cooldown` でbuildできます。
+[v0.7.0 の go.mod](https://github.com/dev-hato/gomod-cooldown/blob/v0.7.0/go.mod) には移管前のモジュールパスが書かれています。
+[現在のパス](go.mod)を使う安定版が出るまでは、新しいパスに `@latest` を付けてインストールすると失敗する場合があります。
+同じソースから再現できるようにするには、コミットを指定してチェックアウトしてください。
 
 ## 使い方
+
+更新対象のモジュールのルートで実行します。
 
 ```sh
 cd /path/to/your/module
@@ -37,197 +36,111 @@ gomod-cooldown --cooldown=14d -- go get -u -t ./...
 go mod tidy
 ```
 
-更新対象moduleのrootで実行してください。`-t` はtestが使う依存関係も更新します。testの
-依存関係を更新しない場合は、`-t` を外して `go get -u ./...` を使います。更新後は
-`go.mod` と `go.sum` の差分を確認し、そのmoduleのtestを実行してください。
+テスト用の依存関係を更新しない場合は `-t` を外します。
+後続の `go mod tidy` には一時プロキシが適用されません。
+更新後は `go.mod` と `go.sum` の差分を確認し、テストを実行してください。
 
-このworkflowでは `go get -u all` を避けてください。`all` は、更新前のpackage graphに
-ある依存module内のinternal packageも、提供moduleを更新しながら対象として保持することが
-あります。新しいmoduleでそのinternal packageが削除されていることがあります。
-その場合、main moduleが直接importしていなくても `does not contain package` で失敗します。
-`./...` に限定すると、main module内のpackageを起点に更新できます。
+`go get -u all` では、依存先が更新前に使っていた内部パッケージも更新対象に残ることがあります。
+更新先でそのパッケージが削除されていると、直接インポートしていなくても `does not contain package` で失敗します。
+`./...` を使うと、自分のモジュール内のパッケージを起点に更新できます。
 
-構文は `gomod-cooldown [flags] -- command [args...]` です。コマンドはshellを経由せず、
-元のargvのまま実行されます。子プロセスの `GOPROXY` には一時ローカルURLだけが設定
-され、呼び出し元の環境変数や `go env` 設定は変更されません。
+## コマンドリファレンス
 
-フラグは次のとおりです。
+構文は `gomod-cooldown [flags] -- command [args...]` です。
+シェルを介さず、渡された引数のままコマンドを起動します。
+子プロセスの `GOPROXY` だけを一時プロキシの URL に変更し、呼び出し元の環境や `go env` の設定は変えません。
 
-- `--cooldown=14d`: Goのduration形式に加えて、`d` を厳密に24時間として受け付けます。
-  例： `168h`、`1.5d`、`7d`、`14d12h`。`1.5d` は36時間です。正の値が必要です。
-- `--upstream=https://proxy.golang.org`: 単一の固定upstream GOPROXYを指定します。
-- `--time-source=commit`: 既定値です。`.info.Time` だけを使い、通常のGo commandと
-  同じくmodule単位のdiscovery requestだけで完了します。`combined` はindex timestampも
-  使う、高コストの明示opt-inモードです。
-- `--upstream-timeout=30s`: upstream HTTP requestのタイムアウトです。
-- `--verbose`: upstream requestと判定の詳細を出力します。
+### オプションと既定値
 
-`--help` と `-h` は `--` なしでcommand helpをstdoutへ表示し、正常終了します。
-`--version` はstdoutへ `gomod-cooldown <version>` を表示します。module version metadataが
-埋め込まれていないbuildではversionは `devel` です。
+- `--cooldown=14d` は待機期間です。Go の時間表記に加え、1 日を 24 時間とする `d` を使えます。`168h`、`1.5d`（36 時間）、`7d`、`14d12h` などの正の値を指定します。
+- `--upstream=https://proxy.golang.org` で上流の GOPROXY を 1 つ指定します。
+- `--time-source=commit` はコミット時刻で判定します。`combined` はインデックスの取得に時間がかかります。[時刻の判定](#時刻の判定)を参照してください。
+- `--upstream-timeout=30s` は上流への HTTP リクエストの制限時間です。
+- `--verbose` を付けると、上流へのリクエストや判定の詳細を出力します。
 
-次のexit statusはv1 CLI contractの一部です。
+`--help` と `-h` はヘルプを、`--version` は `gomod-cooldown <version>` を標準出力に表示します。
+いずれも `--` は不要です。モジュールのバージョン情報を含まないビルドでは `devel` と表示します。
+診断は標準エラー出力に書き込みます。子プロセスは呼び出し元の標準入出力と標準エラー出力を引き継ぎます。
 
-- `0`: 子commandが成功した場合、またはhelp/versionを要求した場合。
-- `1`: wrapperのsetupまたは内部処理に失敗した場合。
-- `2`: CLIの使い方が不正な場合。
-- `126`: 子commandは見つかったが起動できなかった場合。
-- `127`: 子commandが見つからなかった場合。
-- それ以外では、子commandが通常終了したstatusをそのまま返します。LinuxとmacOSでは、
-  子commandとその子孫を専用process groupで実行します。wrapperに届いたSIGINTとSIGTERMは、
-  そのgroupへ1回だけforwardします。対話的なcontrolling terminalでは、実行中だけ
-  子process groupがforegroundになります。そのため、terminal inputとterminal由来の
-  SIGINT/SIGTERMは通常どおり動作します。signal終了は `128 + signal`（SIGINTは`130`、
-  SIGTERMは`143`）として返します。
+### 終了コードとシグナル
 
-helpとversionの出力先はstdoutです。wrapperの診断はstderrへ出力し、子processは呼び出し元の
-stdin、stdout、stderrを引き継ぎます。
+- `0` は子コマンドの成功、ヘルプまたはバージョンの表示を示します。
+- `1` は準備または内部処理の失敗、`2` は引数の誤りを示します。
+- `126` は子コマンドを起動できない場合、`127` は見つからない場合に返します。
+- 子コマンドが通常終了した場合は、その終了コードをそのまま返します。
 
-## フィルタ対象
+Linux と macOS では、子コマンドとその子孫を専用のプロセスグループで実行します。
+ラッパーに届いた SIGINT と SIGTERM はそのグループに 1 回だけ転送します。
+対話端末では実行中だけ子グループがフォアグラウンドになり、端末入力や端末由来のシグナルを通常どおり受け取れます。
+シグナルによる終了時は `128 + シグナル番号` を返します。SIGINT なら `130`、SIGTERM なら `143` です。
 
-フィルタするのは、次のversion discovery endpointだけです。
+## 絞り込みの仕組み
 
-```text
-/<module>/@v/list
-/<module>/@latest
-```
+対象は `/<module>/@v/list` と `/<module>/@latest` だけです。
+バージョンを指定する `.info`、`.mod`、`.zip` などのリクエストは上流にそのまま渡します。
+たとえば `go get example.com/mod@v1.2.3` なら待機期間中もそのバージョンを取得できます。
 
-`.info`、`.mod`、`.zip`を含むversion-specific endpointと、その他のGOPROXY endpointは
-すべて指定upstreamへ透過します。そのため、`go get example.com/mod@v1.2.3` のような
-明示指定や、`go.mod` にすでに記録されたversionはcooldown中でもダウンロードできます。
+上流の `@latest` が新しすぎるときは、`@v/list` に残ったタグ付き安定版のうち、バージョンが最も高いものを返します。
+安定版がなければプレリリースを同じ基準で選びます。
+疑似バージョンを新たに作らないため、古い候補が疑似バージョンしかないと `@latest` が 404 になる場合があります。
 
-upstreamの `@v/list` に含まれるversionの `.info` endpointが404か410を返すことがあります。
-その場合、その取得不能なversionだけを使用不能としてdiscoveryから除外します。この
-negative resultは同じCLI実行が終わるまでcacheします。403、429、5xx、通信エラー、不正
-または整合しないmetadataなど、その他の `.info` 失敗は引き続きdiscovery全体を502で
-fail closedにします。
+### 取得できないバージョンとキャッシュ
 
-また、cooldownはraw listにある取得可能な最高compatible versionを除外することが
-あります。その場合でも、それだけを理由に、より高い `+incompatible` versionを
-暗黙のdiscoveryで選びません。除外された
-compatible versionの `.mod` が実際のmodule-awareなファイルなら、それより高い
-`+incompatible` 候補も除外します。`module <path>` だけで構成されたsyntheticなlegacy
-`.mod` はmodule-awareの根拠とみなさないため、その場合は候補を残します。exact指定または
-pin済みの `+incompatible` versionは、version-specific endpointの透過によって引き続き
-ダウンロードできます。
+一覧にあるバージョンの `.info` が 404 または 410 を返すと、その候補だけを除外します。
+403、429、5xx、通信障害、メタデータの異常や不整合などは、候補の取得自体を 502 で失敗させます。
 
-GOPROXYのdiscovery requestからは、元のversion queryや現在選択中のversionを判別できません。
-そのため、この保護によって `@v2` のようなversion-prefix queryも暗黙のdiscoveryから
-見えなくなる場合があります。この区別が必要な場合はexact versionを指定してください。
+検証済みの `.info` と取得不能の判定は 1 回の実行中だけ再利用します。`@v/list` と `@latest` は毎回上流から取得します。
+404 の後に別のプロキシや直接接続で待機期間を迂回しないよう、子プロセスの `GOPROXY` に予備のプロキシや `,direct` を追加しません。
 
-子プロセスの `GOPROXY` に `https://proxy.golang.org,direct` などのfallbackは追加しません。
-discovery endpointが返す404によって、後段proxyで迂回されないようにするためです。
+### メジャーバージョンをまたぐ更新
 
-version判定用に検証済みの `.info` metadataも、1回のCLI実行中だけmemoryにcacheして
-再利用します。すべてのcacheは終了時に破棄され、次回起動には引き継ぎません。変化し得る
-`@v/list` と `@latest` 自体はcacheせず、requestごとにupstreamから取得します。
+互換性のある最上位の候補を外した結果、それより高い `+incompatible` 版が選ばれるのを防ぎます。
+除外した候補の `.mod` がモジュール対応を示していれば、それより高い `+incompatible` 版も除外します。
+旧形式のために生成された `module <path>` だけの `.mod` なら、その候補は残します。
 
-## availability time
+プロキシへの問い合わせからは、元のバージョン指定や現在選んでいるバージョンが分かりません。
+このため `@v2` のような前方一致の指定でも候補が見えなくなる場合があります。必要ならバージョン全体を指定してください。
 
-`.info.Time` はcommit timeであり、公開日時ではありません。新しいtagが古いcommitを
-指すことがあるためです。既定値がcommit modeなのは、module単位のproxy requestだけで
-判定でき、対話的なCLI利用でも実用的だからです。
+## 時刻の判定
 
-公式の `index.golang.org` feedは、module versionが `proxy.golang.org` へ最初にcache
-された時刻を含みます。このfirst-cached timeはavailability timeとして扱いますが、
-厳密なtag公開日時ではありません。
+既定の `commit` は `.info.Time` を使います。モジュールごとに問い合わせれば済むため、対話的な操作に向いています。
+ただし、古いコミットに新しいタグを付けると、公開直後でも候補に入ります。
 
-`--time-source=combined` は明示opt-inです。indexにはmodule単位のlookup APIがありません。
-そのため起動時に、cutoff直前から現在までの時系列global feedを `since` と `limit=2000` で
-最終short pageまで読み切ります。cooldownの期間が長い場合、処理に時間がかかります。不正
-record、HTTP失敗、timeout、cursorの進行停止はfail closedで扱い、commit timeだけへ黙って
-fallbackしません。このモードでは正確に `https://proxy.golang.org` をupstreamとして指定
-する必要があります。
-
-候補versionごとの判定は次のとおりです。
+`combined` では `proxy.golang.org` に最初にキャッシュされた時刻も使います。
+この時刻もタグの公開時刻とは限りません。上流には `https://proxy.golang.org` を指定してください。
 
 ```text
-availableAt = max(commitTime, firstCachedTime)
-cutoff = now - cooldown
-availableAt <= cutoff なら許可
+判定時刻 = max(コミット時刻, 初回キャッシュ時刻)
+基準時刻 = 現在時刻 - 待機期間
+判定時刻 <= 基準時刻 なら許可
 ```
 
-完全に取得したrecent snapshotに存在しないversionは、first-cached timeがcutoff以前で
-あったものとして扱います。indexとproxyの反映タイミングにはraceがあり得るため、
-これは厳密なセキュリティ境界ではありません。
+`index.golang.org` にはモジュール単位の検索 API がありません。
+起動時に基準時刻付近から現在までの全モジュールの履歴を `since` と `limit=2000` で取得し、件数が上限を下回るページまで読みます。
+期間が長いほど時間がかかります。不正なデータ、HTTP エラー、タイムアウト、カーソルの停止があれば、子コマンドを起動せずに終了します。
 
-upstreamの `@latest` が新しすぎるときは、`@v/list` をフィルタし、許可されたtagged
-releaseのうちsemantic versionがもっとも高いものを返します。releaseがなければもっとも高い
-prereleaseを返します。pseudo-versionは新たに作りません。そのため、古い候補が
-pseudo-versionだけのmoduleでは `@latest` が404になることがあります。一方で、pin済み
-pseudo-versionのversion-specific endpointは引き続きダウンロードできます。
+取得した履歴にないバージョンは、基準時刻以前にキャッシュされたとみなします。
+インデックスとプロキシには反映の時間差があり、公開直後のバージョンを完全には遮断できません。
 
-## 注意点とトラブルシューティング
+## トラブルシューティング
 
-- LinuxまたはmacOSでwrapperが子processへterminalのforegroundを渡している間は、`Ctrl-Z`と
-  `fg`を使う従来の対話的なshell job controlには未対応です。wrapper内のcommandをsuspendせず、
-  対応済みのSIGINT/SIGTERMを使ってください。その他のUnix targetはbest effortです。非terminal
-  の子processでは専用process groupを使いますが、character deviceのstdinでは対話入力を保つため
-  wrapperと子processが同じgroupを使います。上記のsignal 1回配送の保証はLinux/macOSに限ります。
-- cooldown判定はmodule pathごとに独立しています。同時にreleaseされたversionを組み合わせる
-  必要がある関連module群について、全体の互換性を解決するものではありません。連携した更新が
-  必要なecosystemでは、そのupgrade guideに従うか、互換性が分かっているexact version群を
-  指定してください。
-- 親moduleと新しく分割されたnested moduleの両方に同じpackageが含まれるために起きる
-  ambiguous importは、このツールでは解決できません。古いmodule requirementを削除するか、
-  意図したmodule versionを選んでから再実行してください。
-- `go get example.com/mod@v1.2.3` のようなexact requestは、version-specific proxy
-  endpointを使います。 `go.mod` ですでにpinされたversionも同様です。そのため、cooldownでは
-  保留されません。これは明示的なescape hatchとして意図した挙動です。
-- `GOPRIVATE` や `GONOPROXY` によってGo commandがこのproxyを迂回することがあります。
-  これはGo標準の挙動であり、このツールはprivate moduleの取得を制御しません。
-- 対応するupstream GOPROXYは1つだけです。子プロセスにはローカルproxy URLだけを渡し、
-  `,direct` や別proxyへのfallbackは追加しません。
-- module cacheに既存データがあれば、Go commandはnetwork requestを行わない場合が
-  あります。proxyの挙動を確認する際はfresh cacheを使ってください。
-- 502はdiscovery metadataまたは完全なindex snapshotを検証できなかったことを表します。
-  空の候補一覧として扱わず、原因をstderrへ出力します。
-- 除外したversionについては、ログに情報を記録します。記録する項目はmodule、version、
-  commit time、取得できたfirst-cached time、effective availability time、cutoffです。
-- Dependabot security updatesの代替ではありません。併用することを想定しています。
-
-## 開発
-
-最低対応toolchainはGo ${GO_VERSION}です。CIではGo ${GO_VERSION}でcore testを
-実行し、Linux、macOS、WindowsでCLIのtest、build、smoke testを行います。ローカルでの
-全確認手順とcontribution processは [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
-
-```sh
-go fix ./...
-golangci-lint fmt
-go mod tidy
-go test ./...
-go vet ./...
-go test -race ./...
-golangci-lint run
-```
-
-テストは `httptest.Server`、inject可能なHTTP clientとclockを使うため、外部networkに
-依存しません。E2Eでは本物のGo commandをローカルfake GOPROXYに対して実行します。
-また、Prometheus、Helm、Caddyの固定commitからbyte-for-byteで取得した `go.mod` も
-検証します。fixtureの出典は
-[`internal/cli/testdata/large-modules`](internal/cli/testdata/large-modules) に記録しています。
-GitHub Actionsはtest、race検出、vetを実行します。さらに、`govulncheck`、version固定
-した`golangci-lint`、cross-platform build smoke testも実行します。リポジトリ内のPRでは別workflowが
-`go fix ./...`、`golangci-lint fmt`（`gofmt`/`goimports`）の順に実行し、
-差分があれば`actions-diff-pr-management`で修正・整形用PRを作成・更新します。
+- Linux と macOS で子プロセスが端末を使っている間は、`Ctrl-Z` と `fg` による中断と再開に対応していません。ほかの Unix 系 OS ではシグナルの 1 回限りの転送は保証されません。標準入力が文字デバイスなら対話入力を保つため親子でグループを共有し、それ以外なら専用グループを使います。
+- 判定はモジュールパスごとに行います。同時更新が必要なモジュール群は、移行手順に従うか、互換性が分かっているバージョンを個別に指定してください。
+- 親モジュールと分割先のモジュールに同じパッケージがあると、インポート先が曖昧になります。不要な依存関係を外すか、目的のバージョンを指定してください。
+- `GOPRIVATE` や `GONOPROXY` の設定によっては、Go がプロキシを経由しません。モジュールキャッシュだけで解決する場合もあります。動作確認には空のキャッシュを使ってください。
+- 502 が返ったら標準エラー出力でメタデータの取得・検証エラーを確認します。`combined` でインデックスを読み切れなかった場合は、起動時に失敗します。
+- 候補を除外した場合は、モジュール、バージョン、判定に使った時刻や、`+incompatible` 版を除外する根拠となったバージョンがログに残ります。
 
 ## 互換性
 
-v1の互換性contractには、flag名と意味、既定値、stdout/stderrの挙動が含まれます。さらに、
-文書化したexit code、上記のplatform別signal handlingも含まれます。加えて、
-`github.com/dev-hato/gomod-cooldown` のinstall/module pathも含まれます。filteringの挙動を
-文書化済みpolicyに戻す修正patchによって、個別versionの判定結果が
-変わることはあります。その変更は [CHANGELOG.md](CHANGELOG.md) に記録します。
+v1 ではフラグの名前・意味・既定値、出力先、終了コード、シグナルの扱い、モジュールパス `github.com/dev-hato/gomod-cooldown` の互換性を保ちます。
+文書どおりの動作に戻す修正で個別の判定が変わる場合は、[変更履歴](CHANGELOG.md)に記載します。
 
-## ライセンスと第三者通知
+## プロジェクト情報
 
-このプロジェクトは [MIT License](LICENSE) で提供されます。同梱する依存関係とtest
-fixtureにはそれぞれのライセンスが引き続き適用されます。詳細は
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+開発、テスト、リリースの手順は[貢献ガイド](CONTRIBUTING.md)にあります。脆弱性は[セキュリティポリシー](SECURITY.md)に従って非公開で報告してください。
 
-## Inspiration
+本プロジェクトは [MIT ライセンス](LICENSE)で配布します。依存関係とテストデータのライセンスは[第三者の権利表示](THIRD_PARTY_NOTICES.md)を参照してください。
 
-このプロジェクトは [imjasonh/go-cooldown](https://github.com/imjasonh/go-cooldown) に
-着想を得ています。明示指定・pin済みversionをダウンロード可能に保ちながら、
-version discovery endpointだけをフィルタする点が異なります。
+[imjasonh/go-cooldown](https://github.com/imjasonh/go-cooldown) に着想を得ました。
+Go プロジェクトまたは Google との提携・承認・スポンサー関係はありません。

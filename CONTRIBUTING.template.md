@@ -1,7 +1,7 @@
 # Contributing to gomod-cooldown
 
-Thank you for contributing. Bug reports, focused fixes, tests, and
-documentation improvements are welcome.
+See the [release checklist](.github/RELEASE_CHECKLIST.md) for publishing
+and resuming a release.
 
 ## Before opening an issue
 
@@ -20,7 +20,8 @@ hook after cloning:
 pre-commit install
 ```
 
-Run the same core checks used by CI:
+Use the golangci-lint version in [.tool-versions](.tool-versions). Run the
+core checks from the repository root:
 
 ```sh
 go fix ./...
@@ -30,33 +31,56 @@ go test ./...
 go vet ./...
 go test -race ./...
 golangci-lint run
+go tool golang.org/x/vuln/cmd/govulncheck ./...
 ```
 
-CI also runs vulnerability analysis and builds and smoke-tests the CLI on
-Linux, macOS, and Windows. The pinned tool versions and complete test matrix in
-`.github/workflows` are authoritative.
+The [CI workflow](.github/workflows/ci.yml) tests the minimum Go version
+and also the stable toolchain when newer. It runs tests, builds and smoke
+checks on Linux, macOS and Windows.
 
-Tests must be deterministic and must not depend on the public module proxy or
-other external network services. Prefer `httptest.Server`, injected clocks and
-clients, and local fake GOPROXY data. If a test copies an upstream file, record
-its immutable source revision, checksum, license, notices, and modification
-status in `THIRD_PARTY_NOTICES.md`.
+Keep tests deterministic and offline. Use `httptest.Server`, injected clocks
+and clients, and fake GOPROXY data. End-to-end tests run the real Go command
+against a local proxy. Linux and macOS process-group tests that need a PTY
+require `script`. See the [fixture guide](internal/cli/testdata/large-modules/README.md)
+before copying upstream files.
+
+## Regenerate documentation
+
+Edit both README templates for a change in user behavior. Edit
+`CONTRIBUTING.template.md` for this guide and `.rulesync/rules/overview.md`
+for the agent instructions. The [format workflow](.github/workflows/format.yml)
+generates their published copies. To reproduce the documentation steps,
+use the Node.js version in [package.json](package.json) and install GNU
+`envsubst`. Run from the repository root:
+
+```sh
+export GO_VERSION="$(awk '/^go / {print $2; exit}' go.mod)"
+for name in README README.ja CONTRIBUTING
+do
+  envsubst '$GO_VERSION' < "$name.template.md" > "$name.md"
+done
+npm ci --ignore-scripts
+npx --no-install rulesync generate
+npx --no-install prettier --write '**/*.md'
+git diff --check
+```
+
+Review the templates and their generated copies together. When the minimum Go
+version changes, check the unreleased changelog entry too.
 
 ## Pull requests
 
 - Keep each pull request focused and explain the user-visible behavior it
   changes.
 - Add regression tests for bug fixes and tests for new behavior.
-- Update both `README.md` and `README.ja.md` when changing documented behavior.
-- Treat documented v1 flags, defaults, output streams, exit codes, signal
-  handling, and module path as compatibility commitments.
+- Check the [v1 compatibility contract](README.md#compatibility) and record
+  user-visible changes in [CHANGELOG.md](CHANGELOG.md).
 - Run the checks above and review generated `go.mod` and `go.sum` changes before
   submitting.
 
-The repository's formatting workflow runs `go fix ./...` followed by
-`golangci-lint fmt`, then uses `actions-diff-pr-management` to open or update a
-separate pull request with fixes and formatting changes for an in-repository
-branch. Fork pull requests still receive ordinary read-only CI checks.
+For a branch in this repository, CI can propose Go fixes, formatting and
+generated updates in a separate pull request. Fork pull requests receive
+the ordinary read-only checks.
 
 ## License
 

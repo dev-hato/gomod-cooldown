@@ -25,6 +25,14 @@ A `Co-Authored-By:` trailer is fine.
 
 v1 commits to flag names/meanings, defaults, stdout vs. stderr usage, documented exit codes (0, 1, 2, 126, 127, child status, 128+signal), the platform signal behavior, and the module path. Treat changes to any of these as breaking; record behavior corrections in `CHANGELOG.md`.
 
+# Changelog
+
+Keep the `[Unreleased]` section of `CHANGELOG.md` consistent with the implementation.
+When a change makes an existing entry there inaccurate, correct that entry in the same pull request instead of leaving it or adding a second, contradictory one.
+For example, when raising the `go` directive in `go.mod`, update the minimum supported Go toolchain version listed there; no workflow does this automatically.
+When reviewing, flag any `[Unreleased]` entry that no longer matches the code.
+Do not rewrite sections for versions that are already released.
+
 # Generated docs
 
 `README.md`, `README.ja.md`, and `CONTRIBUTING.md` are generated from `*.template.md` via `envsubst '$GO_VERSION'` in `.github/workflows/format.yml`. Edit the templates (and keep the English and Japanese READMEs in sync); edit the generated files only to match.

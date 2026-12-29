@@ -1,7 +1,7 @@
 {
   "devDependencies": {
     "prettier": "3.10.3",
-    "rulesync": "52.0.0"
+    "rulesync": "53.1.0"
   },
   "engines": {
     "node": "26.15.1"

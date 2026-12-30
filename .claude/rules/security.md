@@ -29,10 +29,9 @@ Working correctly is not enough.
 - In GitHub Actions workflows and scripts, keep values from outside inside their string or code:
   - Do not embed `${{ }}` values directly in `run:`; pass them via `env:`.
   - In shell, always double-quote variables, and never use `eval` or build commands from strings.
-  - In jobs with write permissions, keep `persist-credentials: false` and least-privilege `permissions`.
+  - In jobs with write permissions, keep least-privilege `permissions`.
     Also keep `npm install --ignore-scripts` there.
-- Pin new external Actions to full commit SHAs.
-  Avoid dependency versions that were published only very recently.
+- Avoid dependency versions that were published only very recently.
 - When fixing a security issue, always write tests that confirm the issue no longer reproduces.
   - Use the inputs an attacker would use, and confirm the fixed code rejects them safely.
     For example, a fake upstream returning malformed `.info`, oversized or inconsistent lists, or crafted module paths.

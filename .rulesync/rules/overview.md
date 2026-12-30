@@ -16,7 +16,7 @@ Do not edit them directly; edit `.rulesync/rules/` and then run `npx --no-instal
 
 ## Commands
 
-Run the core checks listed in `CONTRIBUTING.md` (`.github/workflows` is authoritative). `golangci-lint` is pinned in `.tool-versions`; `govulncheck` is a `go.mod` tool dependency: `go tool golang.org/x/vuln/cmd/govulncheck ./...`.
+Run the core checks listed in `CONTRIBUTING.md` (`.github/workflows` is authoritative). `golangci-lint` is pinned in `.tool-versions`.
 
 ## Commits and pull requests
 

@@ -22,10 +22,11 @@ Working correctly is not enough.
   Module paths, version lists, `.info`/`.mod` bodies, timestamps, and headers can all be crafted by module authors or a hostile upstream.
 - Discovery must fail closed.
   Malformed, inconsistent, or unverifiable metadata must yield an error (502, or a setup failure for the index), never an unfiltered list or a silent fallback that lets a version bypass the cooldown.
+  Preserve the exception for unavailable `.info` responses documented in `README.md`.
   Never add a `,direct` or secondary-proxy fallback to the child's `GOPROXY`.
 - Hostile responses must never cause panics, hangs, or unbounded memory, goroutine, or cache growth.
   Keep upstream requests bounded by `--upstream-timeout` and the request context.
-- Keep the local proxy bound to loopback only.
+- Keep the local proxy bound to loopback only. Validate the Host header in `internal/cli` and request paths in `internal/proxy`.
   Treat requests from the child as untrusted too, and never let a crafted request path reach a different upstream host or escape the configured upstream path.
 - Start the child directly with its original argv, never through a shell.
   Change only `GOPROXY` in its environment.

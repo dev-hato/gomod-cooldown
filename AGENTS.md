@@ -17,6 +17,14 @@ A `Co-Authored-By:` trailer is fine.
 - If a vulnerability is found during review, do not write the details in a public issue or PR.
   Report it privately via the process in `SECURITY.md`.
 
+# Changelog
+
+Keep the `[Unreleased]` section of `CHANGELOG.md` consistent with the implementation.
+When a change makes an existing entry there inaccurate, correct that entry in the same pull request instead of leaving it or adding a second, contradictory one.
+For example, when raising the `go` directive in `go.mod`, update the minimum supported Go toolchain version listed there; no workflow does this automatically.
+When reviewing, flag any `[Unreleased]` entry that no longer matches the code.
+Do not rewrite sections for versions that are already released.
+
 # Compatibility constraints
 
 v1 commits to flag names/meanings, defaults, stdout vs. stderr usage, documented exit codes (0, 1, 2, 126, 127, child status, 128+signal), the platform signal behavior, and the module path. Treat changes to any of these as breaking; record behavior corrections in `CHANGELOG.md`.

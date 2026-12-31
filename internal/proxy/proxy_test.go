@@ -350,6 +350,7 @@ func TestListLeavesHigherIncompatibleWhenLatestCompatibleIsEligible(t *testing.T
 func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
+			var modCalls atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/example.com/m/@v/list":
@@ -359,7 +360,11 @@ func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 				case "/example.com/m/@v/v2.0.0-preview.1+incompatible.info":
 					_, _ = io.WriteString(w, info("v2.0.0-preview.1+incompatible", now.Add(-30*24*time.Hour)))
 				case "/example.com/m/@v/v1.0.0.mod":
-					http.Error(w, http.StatusText(status), status)
+					if modCalls.Add(1) == 1 {
+						http.Error(w, http.StatusText(status), status)
+						return
+					}
+					_, _ = io.WriteString(w, "module example.com/m\n\ngo 1.24\n")
 				default:
 					http.NotFound(w, r)
 				}
@@ -367,10 +372,15 @@ func TestModuleAwarenessFailureFailsClosed(t *testing.T) {
 			defer up.Close()
 			s := newTestServer(t, up.URL, availability.CommitTimeSource{})
 
-			r := httptest.NewRecorder()
-			s.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
-			if r.Code != http.StatusBadGateway {
-				t.Fatalf("status=%d body=%q", r.Code, r.Body.String())
+			for i, want := range []int{http.StatusBadGateway, http.StatusOK, http.StatusOK} {
+				r := httptest.NewRecorder()
+				s.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/list", nil))
+				if r.Code != want || (want == http.StatusOK && r.Body.Len() != 0) {
+					t.Fatalf("request %d: status=%d body=%q, want status=%d", i+1, r.Code, r.Body.String(), want)
+				}
+			}
+			if modCalls.Load() != 2 {
+				t.Fatalf(".mod calls=%d, want 2", modCalls.Load())
 			}
 		})
 	}
@@ -762,7 +772,7 @@ func TestInfoCacheWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	defer cancelLeader()
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(leaderCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(leaderCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		leaderDone <- err
 	}()
 	receiveWithin(t, firstStarted, "leader request")
@@ -770,7 +780,7 @@ func TestInfoCacheWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	waiterCtx := &doneObservingContext{Context: context.Background(), observed: make(chan struct{})}
 	waiterDone := make(chan infoResult, 1)
 	go func() {
-		got, err := s.info(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		got, err := s.infos.get(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		waiterDone <- infoResult{info: got, err: err}
 	}()
 	receiveWithin(t, waiterCtx.observed, "waiter join")
@@ -806,7 +816,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		leaderDone <- err
 	}()
 	receiveWithin(t, firstStarted, "leader request")
@@ -816,7 +826,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 	waiterCtx := &doneObservingContext{Context: waiterBase, observed: make(chan struct{})}
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := s.info(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
+		_, err := s.infos.get(waiterCtx, module.Version{Path: "example.com/m", Version: "v1.0.0"})
 		waiterDone <- err
 	}()
 	receiveWithin(t, waiterCtx.observed, "waiter join")
@@ -829,7 +839,7 @@ func TestInfoCacheCanceledWaiterDoesNotCancelLeader(t *testing.T) {
 	if err := receiveWithin(t, leaderDone, "leader request"); err != nil {
 		t.Fatalf("leader error=%v", err)
 	}
-	if _, err := s.info(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"}); err != nil {
+	if _, err := s.infos.get(context.Background(), module.Version{Path: "example.com/m", Version: "v1.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if infoCalls.Load() != 1 {

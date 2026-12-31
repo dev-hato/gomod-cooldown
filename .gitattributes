@@ -1,1 +1,7 @@
 internal/cli/testdata/large-modules/**/go.mod text eol=lf
+# Collapse the files rulesync generates from .rulesync/ in pull request diffs.
+CLAUDE.md linguist-generated=true
+AGENTS.md linguist-generated=true
+.claude/rules/** linguist-generated=true
+.github/copilot-instructions.md linguist-generated=true
+.github/instructions/** linguist-generated=true

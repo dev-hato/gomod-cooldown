@@ -16,6 +16,8 @@ Go projectまたはGoogleと提携・承認・スポンサー関係はありま�
 ## インストール
 
 `gomod-cooldown` のbuildとinstallにはGo ${GO_VERSION}以降が必要です。
+commandをラップして実行する場合も、`PATH` 上に `go` が必要です。helpとversionの表示には
+不要です。
 
 公開済みの最新stable releaseをinstallします。
 
@@ -59,8 +61,8 @@ go mod tidy
 - `--time-source=commit`: 既定値です。`.info.Time` だけを使い、通常のGo commandと
   同じくmodule単位のdiscovery requestだけで完了します。`combined` はindex timestampも
   使う、高コストの明示opt-inモードです。
-- `--upstream-timeout=30s`: upstream HTTP requestのタイムアウトです。
-- `--verbose`: upstream requestと判定の詳細を出力します。
+- `--upstream-timeout=30s`: upstream HTTP requestと、private module取得用の各Go commandのタイムアウトです。
+- `--verbose`: module requestと判定の詳細を出力します。
 
 `--help` と `-h` は `--` なしでcommand helpをstdoutへ表示し、正常終了します。
 `--version` はstdoutへ `gomod-cooldown <version>` を表示します。module version metadataが
@@ -83,6 +85,33 @@ go mod tidy
 helpとversionの出力先はstdoutです。wrapperの診断はstderrへ出力し、子processは呼び出し元の
 stdin、stdout、stderrを引き継ぎます。
 
+## Private module
+
+`GOPRIVATE` または `GONOPROXY` に一致するmoduleの更新候補も、常にcooldownの対象です。
+これを無効にするフラグはありません。
+
+```sh
+export GOPRIVATE="github.com/your-org/*"
+gomod-cooldown --cooldown=14d -- go get -u -t ./...
+```
+
+引用符内の `*` にバックスラッシュは不要です。`direct` は `GOPROXY` にだけ指定します。
+
+実行のたびに `go env` で保存済みの設定も含めた有効値を読み取ります。
+子プロセスにだけ `GONOPROXY=none` を設定してローカルproxyを通し、
+明示的に設定した場合も含めて `GONOSUMDB` にprivate moduleのパターンを追加します。
+private moduleのリクエストを公開プロキシやチェックサムデータベースに送ることはありません。
+public moduleは引き続き `--upstream` から取得します。
+
+普段は社内プロキシを使う場合も、別の `go` コマンドが `GOPROXY=direct` でprivate moduleを取得します。
+対話入力なしで認証できるよう、Git、SSH、GOAUTHを設定してください。
+ツールチェーンを自動取得しないため、依存先の要件を満たすGoを `PATH` 上に用意してください。
+一時作業ディレクトリとモジュールキャッシュは終了時に削除します。
+
+公開インデックスにprivate moduleの初回キャッシュ時刻がないため、`--time-source=combined` でも
+コミット時刻で判定します。古いコミットに付けた新しいタグはすぐに候補になることがあります。
+Goのプロキシ経由では `/` を含むブランチ名を指定できないため、コミットハッシュか正規のバージョンを指定してください。
+
 ## フィルタ対象
 
 フィルタするのは、次のversion discovery endpointだけです。
@@ -93,7 +122,8 @@ stdin、stdout、stderrを引き継ぎます。
 ```
 
 `.info`、`.mod`、`.zip`を含むversion-specific endpointと、その他のGOPROXY endpointは
-すべて指定upstreamへ透過します。そのため、`go get example.com/mod@v1.2.3` のような
+すべて指定upstreamへ透過します。private moduleは、直接取得用の
+backendへ渡します。そのため、`go get example.com/mod@v1.2.3` のような
 明示指定や、`go.mod` にすでに記録されたversionはcooldown中でもダウンロードできます。
 
 upstreamの `@v/list` に含まれるversionの `.info` endpointが404か410を返すことがあります。
@@ -174,8 +204,6 @@ pseudo-versionのversion-specific endpointは引き続きダウンロードで�
 - `go get example.com/mod@v1.2.3` のようなexact requestは、version-specific proxy
   endpointを使います。 `go.mod` ですでにpinされたversionも同様です。そのため、cooldownでは
   保留されません。これは明示的なescape hatchとして意図した挙動です。
-- `GOPRIVATE` や `GONOPROXY` によってGo commandがこのproxyを迂回することがあります。
-  これはGo標準の挙動であり、このツールはprivate moduleの取得を制御しません。
 - 対応するupstream GOPROXYは1つだけです。子プロセスにはローカルproxy URLだけを渡し、
   `,direct` や別proxyへのfallbackは追加しません。
 - module cacheに既存データがあれば、Go commandはnetwork requestを行わない場合が

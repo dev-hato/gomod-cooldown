@@ -31,7 +31,7 @@ go test ./...
 go vet ./...
 go test -race ./...
 golangci-lint run
-go tool golang.org/x/vuln/cmd/govulncheck ./...
+go tool govulncheck ./...
 ```
 
 The [CI workflow](.github/workflows/ci.yml) tests the minimum Go version
@@ -80,8 +80,10 @@ version changes, check the unreleased changelog entry too.
   submitting.
 
 For a branch in this repository, CI can propose Go fixes, formatting and
-generated updates in a separate pull request. Fork pull requests receive
-the ordinary read-only checks.
+generated updates in a separate pull request. For pull requests from forks, CI skips the formatting
+job and verifies `.github/workflows/actions.lock` without updating it.
+If the lockfile is out of date, the check fails. Update it on your branch
+and push the change.
 
 ## License
 

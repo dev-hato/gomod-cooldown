@@ -133,7 +133,7 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: flatt-security/setup-takumi-guard-golang@02545d3425218766aac4dca114dcc3f6eaa0df4a # v1.3.0
-      - run: go tool golang.org/x/vuln/cmd/govulncheck ./...
+      - run: go tool govulncheck ./...
   # Keep this stable check name: the main branch ruleset requires "test".
   test:
     name: test

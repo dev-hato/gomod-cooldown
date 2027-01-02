@@ -21,6 +21,19 @@ import (
 
 var now = time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
 
+func TestNewRejectsInvalidUpstreamWithoutEchoingIt(t *testing.T) {
+	for _, upstream := range []string{
+		"https://user:dummy-secret@proxy.example", "https://proxy.example/?dummy-secret",
+		"https://proxy.example/#dummy-secret", "https://proxy.example/%zz-dummy-secret",
+		"ftp://proxy.example/dummy-secret", "https:///dummy-secret",
+	} {
+		_, err := New(Config{Upstream: upstream, Cooldown: time.Hour, Source: availability.CommitTimeSource{}})
+		if err == nil || strings.Contains(err.Error(), "dummy-secret") {
+			t.Errorf("New(%q) error = %v", upstream, err)
+		}
+	}
+}
+
 func TestListFiltersAvailabilityAndOrder(t *testing.T) {
 	commitOld := now.Add(-15 * 24 * time.Hour)
 	commitNew := now.Add(-time.Hour)

@@ -16,6 +16,8 @@ It is not affiliated with, endorsed by, or sponsored by the Go project or Google
 ## Installation
 
 Go ${GO_VERSION} or later is required to build or install `gomod-cooldown`.
+Running a wrapped command also requires `go` on `PATH`; help and version output
+do not.
 
 Install the latest published stable release:
 
@@ -64,8 +66,9 @@ Flags:
 - `--time-source=commit` is the default. It uses only `.info.Time` and has the
   same per-module discovery shape as normal Go commands. `combined` is an
   explicit, high-cost mode that also uses index timestamps.
-- `--upstream-timeout=30s` bounds upstream HTTP requests.
-- `--verbose` emits upstream-request and decision diagnostics.
+- `--upstream-timeout=30s` bounds upstream HTTP requests and each private-module
+  Go command.
+- `--verbose` emits module-request and decision diagnostics.
 
 `--help` and `-h` print command help to stdout and exit successfully without
 requiring `--`. `--version` prints `gomod-cooldown <version>` to stdout. A
@@ -90,6 +93,35 @@ Exit statuses are part of the v1 CLI contract:
 Help and version output use stdout. Wrapper diagnostics use stderr, and the
 child process inherits the caller's stdin, stdout, and stderr.
 
+## Private modules
+
+The cooldown always applies to discovery for modules matching `GOPRIVATE`
+or `GONOPROXY`. There is no opt-out flag.
+
+```sh
+export GOPRIVATE="github.com/your-org/*"
+gomod-cooldown --cooldown=14d -- go get -u -t ./...
+```
+
+Leave `*` unescaped inside quotes. Use `direct` only with `GOPROXY`.
+
+Each run reads the effective settings with `go env`, including saved values.
+For the child only, it sets `GONOPROXY=none` to route requests through the
+local proxy and adds private patterns to `GONOSUMDB`, even when explicitly set.
+Private requests never go to the public upstream or checksum database.
+Public modules still use `--upstream`.
+
+A separate `go` command fetches private modules with `GOPROXY=direct`,
+even if you normally use a corporate proxy. Configure Git, SSH or GOAUTH for
+noninteractive access. The `go` on `PATH` must satisfy private dependencies
+because automatic toolchain downloads are disabled. The temporary workspace
+and module cache are removed on exit.
+
+The public index lacks private cache timestamps, so private modules use
+commit time even with `--time-source=combined`. A new tag on an old commit
+can already be eligible. For branch names containing `/`, use a commit hash
+or canonical version because the proxy protocol cannot query those names.
+
 ## What is filtered
 
 Only these version-discovery endpoints are filtered:
@@ -100,7 +132,8 @@ Only these version-discovery endpoints are filtered:
 ```
 
 All version-specific endpoints, including `.info`, `.mod`, and `.zip`, and all
-other GOPROXY endpoints are passed through to the configured upstream. Therefore,
+other GOPROXY endpoints are passed through to the configured upstream (or the
+direct backend for private modules). Therefore,
 an explicit request such as `go get example.com/mod@v1.2.3` and a version already
 recorded in `go.mod` can be downloaded even during its cooldown.
 
@@ -191,8 +224,6 @@ version-specific endpoints.
   version-specific proxy endpoints. A version already pinned in `go.mod` does
   too. So it is not held back by the cooldown. This is intentional and
   provides an explicit escape hatch.
-- `GOPRIVATE` and `GONOPROXY` may cause the Go command to bypass this proxy.
-  That is normal Go behavior; this tool does not control private-module access.
 - Exactly one upstream GOPROXY is supported. The child receives only the local
   proxy URL; no `,direct` or secondary-proxy fallback is added.
 - The module cache may satisfy a command without a network request. Use a fresh
